@@ -1648,6 +1648,17 @@ class InstallerTests(Base):
         self.assertSameFile(self.opener, "termux-url-opener")
         self.assertSameFile(self.file_hook, "termux-file-editor")
 
+    def test_a_check_stopped_with_ctrl_c_is_not_called_a_failure_with_a_message_above(self):
+        r = self.install(stdin=LOGIN)  # everything in place and signed in
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.fake_tool("python3", "exit 130\n")  # what pcloud.py ends with when Ctrl+C is pressed
+        r = self.install()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the pCloud check was stopped before it finished", r.stdout)
+        self.assertIn("pcloud check", r.stdout)
+        self.assertNotIn("the message above says why", r.stdout)
+        self.assertNotIn("All set.", r.stdout)
+
     def test_no_internet_during_the_install_is_not_blamed_on_the_sign_in(self):
         self.env["YT2PCLOUD_HOSTS"] = "127.0.0.1:9"  # nothing answers there
         r = self.install(stdin=LOGIN)

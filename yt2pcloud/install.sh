@@ -83,7 +83,13 @@ fi
 # shellcheck source=/dev/null
 echo "== Downloads go to: $(DOWNLOAD_DIR="$HOME/storage/shared/Music"; . "$SETTINGS"; echo "$DOWNLOAD_DIR")"
 echo "== Checking the pCloud sign-in (your password is not saved, only a login token)"
-if ! YT2PCLOUD_COMMAND="pcloud" python3 "$HERE/pcloud.py" check; then
+status=0
+YT2PCLOUD_COMMAND="pcloud" python3 "$HERE/pcloud.py" check || status=$?
+if [ "$status" -eq 130 ]; then  # stopped with Ctrl+C
+    echo "Everything is installed, but the pCloud check was stopped before it finished."
+    echo "Run it when you are ready:  pcloud check"
+    exit 1
+elif [ "$status" -ne 0 ]; then
     echo
     echo "Everything is installed, but the pCloud check did not get through: the message above says why."
     echo "Try again with:  pcloud check"
