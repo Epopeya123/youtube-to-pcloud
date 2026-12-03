@@ -1230,13 +1230,16 @@ class PickerTests(Base):
 
     def test_a_number_that_is_not_listed_and_a_word_that_matches_nothing(self):
         self.song("Track 02.m4a", folder=self.music)
-        r = self.run_cli("ask", stdin="7\nzzz\n\u00b2\n\n")
+        r = self.run_cli("ask", stdin="7\nzzz\n\u00b2\n1 \u00b3\n\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("That number is not in the list: 7.", r.stdout)
         self.assertIn('No audio file has "zzz"', r.stdout)
         # a raised 2 is a digit but no number: not a pick, and not a search for names with a 2 in them either
         self.assertIn("That number is not in the list: \u00b2.", r.stdout)
         self.assertNotIn('with "\u00b2" in the name', r.stdout)
+        # next to a number that is in the list, only the one that is not gets named
+        self.assertIn("That number is not in the list: \u00b3.", r.stdout)
+        self.assertNotIn("uploadfile", self.mock.methods())
 
     def test_a_number_from_the_longer_list_is_not_dropped_without_a_word(self):
         # after a search the list is shorter: "2" was the old tune before, now it is nothing

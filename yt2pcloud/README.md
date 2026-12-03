@@ -90,8 +90,8 @@ git -C ~/youtube-to-pcloud pull && bash ~/youtube-to-pcloud/yt2pcloud/install.sh
   only when pCloud asks for a code by email first, or stops waiting for the two-factor code.
 - **Codes.** If the account uses two-factor, the script asks for the code. It has pCloud send the SMS; if the
   SMS cannot be sent and the pCloud app is signed in on one of your devices, the code comes as a notification
-  from that app instead. If pCloud can send no code at all, the script says so: press Enter there and try
-  later. pCloud's website also has a step where a code is sent by email; the script follows it if pCloud asks.
+  from that app instead. If pCloud can send no code at all, the script says so: pressing Enter there stops
+  the sign-in, to try again later. pCloud's website also has a step where a code is sent by email; the script follows it if pCloud asks.
 - **Being signed out by itself.** A login token ends when it goes unused for too long. pCloud's default is 31
   days; the script now asks for the longest pCloud allows: 62 days unused, two years in all. `pcloud check` shows
   the dates pCloud really gave. So if you do not use the script for two months, expect to sign in again:

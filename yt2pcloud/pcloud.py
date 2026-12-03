@@ -314,7 +314,8 @@ def _two_factor(host, deviceid, response):
                 print(f"pCloud could not send the login code ({e}).")
                 unsent = e
         if unsent:
-            print("If a code from pCloud reached you a moment ago, type it. If not, press Enter and try later.")
+            print("If a code from pCloud reached you a moment ago, type it. If not, press Enter to stop here, "
+                  "and try again later.")
     refusal = None
     for tries_left in reversed(range(SIGN_IN_TRIES)):
         try:
@@ -878,7 +879,8 @@ def _pick_files():
                 continue
             # one number that is not in the list may be a word of a name: a year, "Track 07"
         elif parts and all(p.isdigit() for p in parts):  # digits that make no number: a raised 2, say
-            print(f"That number is not in the list: {choice}.")
+            unknown = [p for p in parts if not p.isdecimal() or not 1 <= int(p) <= len(shown)]
+            print(f"That number is not in the list: {', '.join(unknown)}.")
             continue
         key = _search_key(choice)
         hits = [path for path in files if key and key in _search_key(os.path.basename(path))]
