@@ -865,10 +865,11 @@ class UploadTests(Base):
         self.assertEqual(len(self.mock.playlist("Gym")["files"]), 1)
 
     def test_bad_playlist_choice_is_skipped(self):
-        r = self.run_cli("ask", self.song(), stdin="y\n9,x\n")
+        r = self.run_cli("ask", self.song(), stdin="y\n9,x,\u00b2\n")  # (a raised 2 is a digit, but not a number)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("skipped '9'", r.stdout)
         self.assertIn("skipped 'x'", r.stdout)
+        self.assertIn("skipped '\u00b2'", r.stdout)
 
     def test_expired_login_asks_again_and_carries_on(self):
         self.mock.expire_tokens()
@@ -1080,10 +1081,11 @@ class PickerTests(Base):
         self.assertEqual(list(self.mock.files_in("/My Music")), ["Old tune.mp3"])
 
     def test_a_number_that_is_not_listed_and_a_word_that_matches_nothing(self):
-        r = self.run_cli("ask", stdin="7\nzzz\n\n")
+        r = self.run_cli("ask", stdin="7\nzzz\n\u00b2\n\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("That number is not in the list: 7.", r.stdout)
         self.assertIn('No audio file has "zzz"', r.stdout)
+        self.assertIn('No audio file has "\u00b2"', r.stdout)
 
     def test_a_number_from_the_longer_list_is_not_dropped_without_a_word(self):
         # after a search the list is shorter: "2" was the old tune before, now it is nothing

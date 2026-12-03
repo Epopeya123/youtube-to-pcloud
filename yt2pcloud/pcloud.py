@@ -849,7 +849,7 @@ def _pick_files():
             return []
         parts = [p for p in re.split(r"[,\s]+", choice) if p]
         unknown = []
-        if parts and all(p.isdigit() for p in parts):
+        if parts and all(p.isdecimal() for p in parts):
             unknown = [p for p in parts if not 1 <= int(p) <= len(shown)]
             if not unknown:
                 return list(dict.fromkeys(shown[int(p) - 1] for p in parts))
@@ -979,7 +979,7 @@ def _choose_playlists(cloud, fileids, question="Add to a playlist?"):
             if name:
                 cloud.create_playlist(name, fileids)
                 print(f"  created playlist {name}")
-        elif part.isdigit() and 1 <= int(part) <= len(playlists):
+        elif part.isdecimal() and 1 <= int(part) <= len(playlists):
             _add_to_playlist(cloud, playlists[int(part) - 1], fileids)
         else:
             print(f"  skipped '{part}': not in the list")
