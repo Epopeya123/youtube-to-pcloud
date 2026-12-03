@@ -31,6 +31,10 @@ description of listtokens does not mention; marks_current lets the tests try bot
 queries keeps the address part of every request, so that a test can check that no
 password and no code ever travels there.
 
+garble is for answers that no real server has given: a test puts a function there that
+bends an answer out of shape (a number sent as text, a field of the wrong kind) to check
+that the script ends with a plain message, or carries on, instead of crashing.
+
 Keep it matching the real server.
 """
 
@@ -70,6 +74,7 @@ class MockPCloud:
         self.code_error = None  # e.g. 4000: checking a two-factor or email code is refused with this
         self.digest_error = None  # 404: getdigest is gone (an HTTP error); another number: it answers that error
         self.marks_current = True  # listtokens marks the login that is asking, as pCloud's website expects
+        self.garble = None  # tests of malformed answers: a function (method, answer) -> the answer to send
         self.trusted_devices = set()
         self.digests = set()
         self.tokens = {}  # token -> what listtokens tells about it
@@ -185,7 +190,8 @@ class MockPCloud:
         with self.lock:
             self.calls.append((region, method, params))
             self.agent = agent
-            return self._handle(region, method, params, upload)
+            answer = self._handle(region, method, params, upload)
+            return self.garble(method, answer) if self.garble and answer is not None else answer
 
     def _new_id(self):
         self.next_id += 1

@@ -417,6 +417,110 @@ class NoDigestTests(Base):
         self.assertEqual(self.mock.sign_ins(), [])
 
 
+class OddAnswerTests(Base):
+    """Answers bent out of shape on purpose (no real server has sent them): never a crash."""
+    account_region = "us"
+    tfa_type = 1
+
+    def bend(self, change):
+        """change(method, answer) edits a copy of every answer the fake pCloud sends."""
+        def garble(method, answer):
+            answer = dict(answer)
+            change(method, answer)
+            return answer
+        self.mock.garble = garble
+
+    def known_on_the_wrong_server(self):
+        os.makedirs(os.path.dirname(self.config))
+        with open(self.config, "w") as f:
+            json.dump({"host": self.mock.hosts["eu"], "auth": "dead", "email": EMAIL, "deviceid": "abc"}, f)
+
+    def assertNoCrash(self, r):
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertNotIn("Traceback", r.stdout)
+
+    def test_error_numbers_sent_as_text_are_read_as_numbers(self):
+        def as_text(method, answer):
+            if answer.get("result"):
+                answer["result"] = str(answer["result"])
+        self.bend(as_text)
+        r = self.run_cli("login", stdin=f"{EMAIL}\nnope\n")
+        self.assertNoCrash(r)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("did not accept that email and password", r.stderr)
+        r = self.run_cli("login", stdin=LOGIN + TFA_CODE + "\n")  # wrong server, then the code: all still followed
+        self.assertNoCrash(r)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.saved()["host"], self.mock.hosts["us"])
+
+    def test_an_answer_whose_result_is_not_a_number_is_called_unreadable(self):
+        for odd in ("oops", None, True, [2000], {"code": 2000}, 2000.5):
+            with self.subTest(result=odd):
+                self.bend(lambda method, answer, odd=odd: answer.update(result=odd) if method == "login" else None)
+                r = self.run_cli("login", stdin=LOGIN)
+                self.assertNoCrash(r)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("pCloud sent an unreadable answer to login.", r.stderr)
+
+    def test_an_error_without_readable_words_is_shown_by_its_number(self):
+        self.bend(lambda method, answer: answer.update(error=None) if answer.get("result") else None)
+        r = self.run_cli("login", stdin=f"{EMAIL}\nnope\n")
+        self.assertNoCrash(r)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("login (digest) -> 2000\n", r.stderr)
+        self.assertNotIn("None", r.stderr)
+
+    def test_another_location_without_a_readable_server_tries_the_other_server(self):
+        for location in ("us", 2, ["api"], {"api": 7}, {"api": "evil.example.com"}, None):
+            with self.subTest(location=location):
+                self.bend(lambda method, answer, location=location:
+                          answer.update(location=location) if answer.get("result") == 2321 else None)
+                if os.path.exists(self.config):
+                    os.remove(self.config)
+                self.mock.calls.clear()
+                self.mock.trusted_devices.clear()
+                r = self.run_cli("login", stdin=LOGIN + TFA_CODE + "\n")
+                self.assertNoCrash(r)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(self.saved()["host"], self.mock.hosts["us"])
+                self.assertEqual([c[0] for c in self.mock.calls if c[1] == "login"], ["eu", "us"])
+
+    def test_a_saved_server_that_says_another_location_without_saying_which(self):
+        # the account was moved, and the answer does not name its new server in a way that can be read
+        self.known_on_the_wrong_server()
+        self.bend(lambda method, answer: answer.update(location="us") if answer.get("result") == 2321 else None)
+        r = self.run_cli("check", stdin=f"\n{PASSWORD}\n{TFA_CODE}\n")
+        self.assertNoCrash(r)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.saved()["host"], self.mock.hosts["us"])
+        self.assertEqual([c[0] for c in self.mock.calls if c[1] == "login"], ["eu", "us"])
+
+    def test_a_wrong_password_after_such_an_answer_stays_within_two_tries(self):
+        self.known_on_the_wrong_server()
+        self.bend(lambda method, answer: answer.update(location="us") if answer.get("result") == 2321 else None)
+        r = self.run_cli("login", stdin=f"\nnope\n\n\n{PASSWORD}\n{TFA_CODE}\n")
+        self.assertNoCrash(r)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # the first password: the saved server (not here), the other one (no), the other one the second way (no);
+        # the second password: only the server that knows the account
+        self.assertEqual([c[0] for c in self.mock.calls if c[1] == "login"], ["eu", "us", "us", "us"])
+
+    def test_the_kind_of_two_factor_sent_as_text_still_gets_its_sms(self):
+        self.bend(lambda method, answer: answer.update(tfatype="1") if answer.get("result") == 2297 else None)
+        r = self.run_cli("login", stdin=LOGIN + TFA_CODE + "\n")
+        self.assertNoCrash(r)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("tfa_sendcodeviasms", self.mock.methods())
+        self.assertIn("Login code: ", r.stdout)
+
+    def test_check_names_the_account_even_when_pcloud_leaves_the_email_out(self):
+        self.bend(lambda method, answer: answer.pop("email", None) if method == "userinfo" else None)
+        r = self.run_cli("check", stdin=LOGIN + TFA_CODE + "\n")
+        self.assertNoCrash(r)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"Signed in to pCloud as {EMAIL} ", r.stdout)
+
+
 class AuthenticatorTests(Base):
     tfa_type = 2
 
@@ -744,6 +848,17 @@ class CoversTests(Base):
         r = self.run_cli("check")
         self.assertIn("2 songs (pCloud has a small picture for 1 of them)", r.stdout)
 
+    def test_one_song_is_not_called_songs(self):
+        fileid = self.mock.add_file("/My Music/One.m4a")
+        r = self.run_cli("check")
+        self.assertIn("/My Music: 1 song (pCloud has no small picture for it). Playlists: 2.", r.stdout)
+        self.mock.files[fileid]["thumb"] = True
+        r = self.run_cli("check")
+        self.assertIn("/My Music: 1 song (pCloud has a small picture for it). Playlists: 2.", r.stdout)
+        self.mock.playlist("Gym")["files"].append(fileid)
+        r = self.run_cli("playlists")
+        self.assertEqual(r.stdout.splitlines(), ["Chill  (0 songs)", "Gym  (1 song)"])
+
 
 class UploadTests(Base):
     def setUp(self):
@@ -851,6 +966,17 @@ class UploadTests(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Two of these files are called Song.m4a. Only the one in Music is taken", r.stdout)
         self.assertEqual({n: f["size"] for n, f in self.mock.files_in("/My Music").items()}, {"Song.m4a": 1000})
+
+    def test_send_uses_the_very_same_file_wherever_it_is_in_the_upload_folder(self):
+        song = self.song("Old.m4a", b"x" * 500)
+        fileid = self.mock.add_file("/My Music/Rock/Old.m4a", b"x" * 500)  # he moved it into a folder of its own
+        r = self.run_cli("send", song, self.song("New.m4a"), "-p", "Chill")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Already in pCloud: /My Music/Rock/Old.m4a", r.stdout)
+        self.assertEqual(list(self.mock.files_in("/My Music")), ["New.m4a"])  # only the new one was sent
+        self.assertEqual(self.mock.methods().count("uploadfile"), 1)
+        new_id = self.mock.files_in("/My Music")["New.m4a"]["id"]
+        self.assertEqual(self.mock.playlist("Chill")["files"], [fileid, new_id])  # both, in the order given
 
     def test_send_says_so_when_pcloud_kept_the_file_under_another_name(self):
         self.mock.add_file("/My Music/Song.m4a", b"the older download")
@@ -962,7 +1088,7 @@ class UploadTests(Base):
         other = self.song("AC\\DC.m4a")
         self.run_cli("send", other)
         r = self.run_cli("send", other)
-        self.assertIn("already in /My Music, using that copy", r.stdout)
+        self.assertIn("Already in pCloud: /My Music/AC\u29f9DC.m4a", r.stdout)
         self.assertIn("AC\u29f9DC.m4a", self.mock.files_in("/My Music"))
         self.assertEqual(self.mock.methods().count("uploadfile"), 2)
 

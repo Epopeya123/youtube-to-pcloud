@@ -141,9 +141,16 @@ def _call(host, method, params=None, upload=None, timeout=120, post=False, label
         _note(host, label, "unreadable answer")
         raise PCloudError(NETWORK, f"pCloud sent an unreadable answer to {method}.")
     result = data.get("result", 0)
+    if isinstance(result, str) and result.strip().isdecimal():
+        result = int(result)  # the number, sent as text
+    if isinstance(result, bool) or not isinstance(result, int):
+        _note(host, label, "unreadable answer")
+        raise PCloudError(NETWORK, f"pCloud sent an unreadable answer to {method}.")
     if result != 0:
-        _note(host, label, f"{result} {data.get('error', '')}".strip())
-        raise PCloudError(result, data.get("error", f"error {result}"), data)
+        said = data.get("error")
+        said = said.strip() if isinstance(said, str) else ""
+        _note(host, label, f"{result} {said}".strip())
+        raise PCloudError(result, said or f"error {result}", data)
     _note(host, label, "ok")
     return data
 
@@ -288,7 +295,7 @@ def _two_factor(host, deviceid, response):
         error.other_way = True  # the password was right: sent the other way, the token may come with it
         raise error
     prompt = "Code from your authenticator app: "
-    if response.get("tfatype") == 1:  # 1: the code is sent to your phone; 2: an authenticator app makes it
+    if str(response.get("tfatype")).strip() == "1":  # 1: the code is sent to your phone; 2: an app makes it
         prompt = "Login code: "
         senders = [("tfa_sendcodeviasms", "pCloud sent you a login code by SMS.")]
         if response.get("hasdevices"):  # a phone or computer where the pCloud app is signed in
@@ -464,10 +471,15 @@ def _sign_in_somewhere(email, password, deviceid, hosts, plain):
             if e.final:
                 raise
             if e.result == WRONG_REGION:
-                right_host = (e.response.get("location") or {}).get("api")
+                location = e.response.get("location")
+                right_host = location.get("api") if isinstance(location, dict) else None
+                others = [h for h in HOSTS if h != host]
                 if _is_pcloud(right_host):
                     queue.insert(0, right_host)
                     hosts[:] = [right_host]
+                elif others:  # "not here", and no readable word on where: the other servers are left
+                    queue.extend(h for h in others if h not in queue)
+                    hosts[:] = others
             elif e.result != LOGIN_FAILED:
                 raise
             # 2000 is a wrong password, or an account that lives in the other region: try the next host.
@@ -924,6 +936,10 @@ def _sort_out(paths, library):
     return same, similar, fresh
 
 
+def _songs(count):
+    return "1 song" if count == 1 else f"{count} songs"
+
+
 def _these(paths):
     return os.path.basename(paths[0]) if len(paths) == 1 else f"these {len(paths)} files"
 
@@ -1010,7 +1026,11 @@ def cmd_send(cloud, paths, playlist_names):
     if missing:
         names = ", ".join(p["name"] for p in playlists) or "none"
         raise PCloudError(0, f"No playlist called {', '.join(missing)}. Your playlists: {names}.")
-    fileids = _upload_all(cloud, paths)
+    # The very same file is used where it is, in whatever folder of the upload folder, and not sent again.
+    same = _sort_out(paths, cloud.library())[0]
+    to_upload = [p for p in paths if p not in same]
+    sent = dict(zip(to_upload, _upload_all(cloud, to_upload)))
+    fileids = [same[p]["fileid"] if p in same else sent[p] for p in paths]
     for name in playlist_names:
         _add_to_playlist(cloud, by_name[name.casefold()], fileids)
 
@@ -1077,14 +1097,18 @@ def cmd_check(cloud):
         print("Sign in now.")
         cloud.host, cloud.auth = login()
         info = _call(cloud.host, "userinfo", {"auth": cloud.auth})
-    print(f"Signed in to pCloud as {info.get('email')} (server {cloud.host}).")
+    print(f"Signed in to pCloud as {info.get('email') or load_config().get('email') or 'your account'} "
+          f"(server {cloud.host}).")
     lifetime = _login_lifetime(cloud)
     if lifetime:
         print(lifetime)
     songs = [f for f in cloud.library() if _is_audio(f.get("name", ""))]
     pictures = sum(1 for f in songs if f.get("thumb"))
-    print(f"Upload folder {cloud.folder}: {len(songs)} songs (pCloud has a small picture for {pictures} of them). "
-          f"Playlists: {len(cloud.playlists())}.")
+    if len(songs) == 1:
+        pictures = "pCloud has a small picture for it" if pictures else "pCloud has no small picture for it"
+    else:
+        pictures = f"pCloud has a small picture for {pictures} of them"
+    print(f"Upload folder {cloud.folder}: {_songs(len(songs))} ({pictures}). Playlists: {len(cloud.playlists())}.")
     print("All good.")
 
 
@@ -1217,7 +1241,7 @@ def main(argv=None):
             print(f"{info.get('email')} on {cloud.host}. Uploads go to {cloud.folder}.")
         elif args.command == "playlists":
             for playlist in cloud.playlists():
-                print(f"{playlist['name']}  ({playlist.get('items', 0)} songs)")
+                print(f"{playlist['name']}  ({_songs(playlist.get('items') or 0)})")
         elif args.command == "covers":
             cmd_covers(cloud)
         elif args.command == "folder":

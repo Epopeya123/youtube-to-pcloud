@@ -22,7 +22,7 @@ After the install, type these in Termux, from any folder:
 | --- | --- |
 | `pcloud check` | Tests the pCloud sign-in. If you are signed out, it signs you in again on the spot. |
 | `pcloud upload` | Lists the newest audio files on the phone. Pick one by number, then the usual questions. |
-| `pcloud find some words` | Is a song with these words in its name in pCloud? `garcia` also finds "García". |
+| `pcloud find some words` | The files in pCloud with these words in their name. `garcia` also finds "García". |
 | `pcloud covers` | Which songs pCloud has a small picture for (see "Cover pictures" below). |
 | `pcloud playlists` | Your playlists. |
 | `pcloud` | The full list. |
@@ -83,10 +83,11 @@ git -C ~/youtube-to-pcloud pull && bash ~/youtube-to-pcloud/yt2pcloud/install.sh
   had been sent. The script now signs in through `login`, the method pCloud's own apps use. This has not been
   confirmed with the real account yet.
 - **How the password travels.** First it is *proved* to pCloud without being sent (pCloud's "digest" login).
-  Only if pCloud says no to that is it sent, encrypted, the way pCloud's website sends it. A wrong password and
-  a way pCloud has stopped taking get the same "no", so a password counts as refused only when both ways were.
-  Each password you type gets one try each way and never more, because pCloud blocks a connection after too
-  many tries.
+  Only if pCloud says no to that is it sent, encrypted, the way pCloud's website sends it. (If sending it was
+  the way that worked for your account last time, that way goes first.) A wrong password and a way pCloud has
+  stopped taking get the same "no", so a password counts as refused only when both ways were. Each password
+  you type gets one try each way, because pCloud blocks a connection after too many tries. A try is repeated
+  only when pCloud asks for a code by email first, or stops waiting for the two-factor code.
 - **Codes.** If the account uses two-factor, the script asks for the code (it has pCloud send the SMS, or a
   notification from the pCloud app if the SMS cannot be sent). pCloud's website also has a step where a code is
   sent by email; the script follows it if pCloud asks.
@@ -102,9 +103,10 @@ git -C ~/youtube-to-pcloud pull && bash ~/youtube-to-pcloud/yt2pcloud/install.sh
 
 ## If something goes wrong
 
-- **"pCloud did not accept that email and password"**: say yes to typing it visibly and try again. If the same
-  password works at my.pcloud.com in the browser, copy the lines under **"What was tried"** to Claude. They hold
-  no password, no code and no login token.
+- **"pCloud did not accept the password"**: say yes when it offers to show the password while you type, and
+  try again. After three tries it stops with **"pCloud did not accept that email and password"**: run
+  `pcloud check` to start over. If the same password works at my.pcloud.com in the browser, copy the lines
+  under **"What was tried"** to Claude. They hold no password, no code and no login token.
 - **"Too many login tries"**: pCloud blocks sign-ins from your connection for a while. Wait an hour, or switch
   between Wi-Fi and mobile data.
 - **"If CTRL or ALT is lit"**: a key that is not a letter got into the password, usually because CTRL in the row
@@ -182,7 +184,7 @@ python3 pcloud.py check                        # test the sign-in; sign in again
 python3 pcloud.py send "Song.m4a" -p "Chill"   # upload and add to a playlist, no questions
 python3 pcloud.py upload "Song.m4a"            # the same questions the share script asks ("ask" works too)
 python3 pcloud.py upload                       # pick from the newest audio files on the device
-python3 pcloud.py find daft punk               # songs in pCloud with these words in the name
+python3 pcloud.py find daft punk               # files in pCloud with these words in the name
 python3 pcloud.py seen "URL"                   # before a download: is this YouTube video in pCloud already?
 python3 pcloud.py covers                       # which songs pCloud has a small picture for
 python3 pcloud.py playlists                    # your playlists
