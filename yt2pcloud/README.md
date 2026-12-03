@@ -62,7 +62,8 @@ number searches their names.
 The installer:
 
 - installs `python`, `ffmpeg`, `nodejs`, `yt-dlp[default]` (or plain `yt-dlp` and `yt-dlp-ejs` if that fails to
-  build) and `mutagen`;
+  build) and `mutagen`. If Termux cannot reach its download servers and these tools are on the phone already,
+  it says so and carries on with the ones installed;
 - puts the two share scripts in `~/bin` (`termux-url-opener` for links, `termux-file-editor` for files), keeping
   a script of your own that was there before as `.bak`, and installs the `pcloud` command;
 - keeps downloading into whatever folder your previous script used, otherwise `Internal storage > Music`;

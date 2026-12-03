@@ -1562,6 +1562,57 @@ class InstallerTests(Base):
         self.assertNotIn("sign-in did not work", r.stdout)
         self.assertSameFile(self.opener, "termux-url-opener")
 
+    def fake_tool(self, name, body=""):
+        path = os.path.join(self.tmp, "fakebin", name)
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\n" + body)
+        os.chmod(path, 0o755)
+
+    def break_tool(self, name):
+        """From now on the fake pkg or pip fails, as on a day when the download server is down."""
+        with open(os.path.join(self.tmp, "fakebin", name), "a") as f:
+            f.write(f'echo "{name}: unable to reach the download server" >&2\nexit 1\n')
+
+    def only_these_tools(self, *names):
+        """A phone that has nothing but the fakes and these few programs."""
+        only = os.path.join(self.tmp, "onlybin")
+        os.makedirs(only)
+        for name in names:
+            os.symlink(sys.executable if name == "python3" else shutil.which(name), os.path.join(only, name))
+        self.env["PATH"] = os.path.join(self.tmp, "fakebin") + os.pathsep + only
+
+    def test_a_tool_update_that_fails_does_not_stop_the_update_of_the_scripts(self):
+        # python, ffmpeg, node and yt-dlp are on the phone already; only their update fails today
+        for tool in ("ffmpeg", "node", "yt-dlp"):
+            self.fake_tool(tool)
+        self.break_tool("pkg")
+        self.break_tool("pip")
+        r = self.install(stdin=LOGIN)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Termux could not update its tools just now", r.stdout)
+        self.assertIn("yt-dlp could not be updated just now", r.stdout)
+        self.assertSameFile(self.opener, "termux-url-opener")
+        self.assertSameFile(self.command, "pcloud.sh")
+        self.assertIn(self.saved()["auth"], self.mock.tokens)
+        self.assertIn("All set.", r.stdout)
+
+    def test_a_tool_that_is_missing_and_cannot_be_installed_stops_it_in_plain_words(self):
+        self.break_tool("pkg")
+        self.only_these_tools("bash", "sh", "dirname", "python3")  # no ffmpeg, no node
+        r = self.install(stdin=LOGIN)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Termux could not install ffmpeg", r.stdout)
+        self.assertIn("run this again", r.stdout)
+        self.assertFalse(os.path.exists(self.opener))
+
+    def test_no_yt_dlp_at_all_stops_it_in_plain_words(self):
+        self.break_tool("pip")
+        self.only_these_tools("bash", "sh", "dirname", "python3")
+        r = self.install(stdin=LOGIN)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("yt-dlp could not be installed", r.stdout)
+        self.assertFalse(os.path.exists(self.opener))
+
     def test_falls_back_to_plain_yt_dlp_when_the_default_extra_fails(self):
         with open(os.path.join(self.tmp, "fakebin", "pip"), "a") as f:
             f.write('case "$*" in *"[default]"*) exit 1 ;; esac\n')

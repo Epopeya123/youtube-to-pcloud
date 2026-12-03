@@ -8,11 +8,33 @@ CONF_DIR="$HOME/.config/yt2pcloud"
 SETTINGS="$CONF_DIR/settings.sh"
 OPENER="$HOME/bin/termux-url-opener"
 
+have() { command -v "$1" > /dev/null 2>&1; }
+
 echo "== Installing tools (skips what is already there)"
-pkg install -y python ffmpeg nodejs
+# Termux's download servers have off days. An update that fails must not stand in the way of
+# the rest (the scripts, the pCloud sign-in) when the tools are on the phone already.
+if ! pkg install -y python ffmpeg nodejs; then
+    for tool in python3 ffmpeg node; do
+        if ! have "$tool"; then
+            echo
+            echo "Termux could not install $tool: the messages above say why."
+            echo "Check the internet connection, then run this again."
+            exit 1
+        fi
+    done
+    echo "== Termux could not update its tools just now (see above). Carrying on with the ones already installed."
+fi
 # yt-dlp[default] also pulls in C extensions that Termux has to compile, which fails
 # without a compiler; then install the plain packages the old phone setup used.
-pip install -U "yt-dlp[default]" mutagen || pip install -U yt-dlp yt-dlp-ejs mutagen
+if ! pip install -U "yt-dlp[default]" mutagen && ! pip install -U yt-dlp yt-dlp-ejs mutagen; then
+    if ! have yt-dlp; then
+        echo
+        echo "yt-dlp could not be installed: the messages above say why."
+        echo "Check the internet connection, then run this again."
+        exit 1
+    fi
+    echo "== yt-dlp could not be updated just now (see above). Carrying on with the version already installed."
+fi
 
 [ -d "$HOME/storage/shared" ] || termux-setup-storage
 

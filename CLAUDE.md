@@ -130,7 +130,9 @@ xvfb-run -a -s "-screen 0 1024x768x24" env KIVY_NO_ARGS=1 KIVY_LOG_MODE=PYTHON \
 
 ## Updating the phone
 yt2pcloud (current): `git -C ~/youtube-to-pcloud pull && bash ~/youtube-to-pcloud/yt2pcloud/install.sh`. Re-running the
-installer is also what updates yt-dlp when YouTube breaks downloads.
+installer is also what updates yt-dlp when YouTube breaks downloads. If `pkg` or `pip` fails (Termux's mirrors have off
+days) and the tools are already on the phone, the installer says so and still installs the scripts and runs the sign-in
+check; it stops only when a tool is missing altogether.
 
 Old podcast setup: `git pull` alone reaches `download_audio.py` and `generate_feed.py`. It does **not**
 reach `~/bin/termux-url-opener` or `~/run_podcast_download.sh`, which `setup.sh`
