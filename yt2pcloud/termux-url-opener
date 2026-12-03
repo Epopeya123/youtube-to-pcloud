@@ -9,6 +9,18 @@ SETTINGS="$HOME/.config/yt2pcloud/settings.sh"
 # shellcheck source=/dev/null
 [ -f "$SETTINGS" ] && . "$SETTINGS"
 
+finish() {
+    echo
+    printf 'Done. Press Enter to close.'
+    read -r _ || true
+    exit 0
+}
+
+# A quick look before the slow part: is this song already in pCloud?
+# It answers 3 only when it is there and you do not want to download it again.
+python3 "$YT2PCLOUD_HOME/pcloud.py" seen "$1"
+[ $? -eq 3 ] && finish
+
 mkdir -p "$DOWNLOAD_DIR"
 saved="$(mktemp)"
 
@@ -36,6 +48,4 @@ else
     echo "Download failed (exit code $status). See the messages above."
 fi
 
-echo
-printf 'Done. Press Enter to close.'
-read -r _ || true
+finish

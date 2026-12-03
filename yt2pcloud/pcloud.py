@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Upload songs to pCloud and add them to your pCloud playlists.
 
-    python3 pcloud.py login                    log in once (saves a token, never your password)
-    python3 pcloud.py ask FILE...              ask whether to upload, then which playlist
+    python3 pcloud.py check                    test the pCloud sign-in, and sign in again if that is needed
+    python3 pcloud.py ask [FILE...]            ask whether to upload, then which playlist (no FILE: pick from a list)
     python3 pcloud.py send FILE... [-p NAME]   upload without questions, optionally into playlist NAME
+    python3 pcloud.py find WORDS               is a song with these words in its name already in pCloud?
+    python3 pcloud.py seen URL                 before downloading a YouTube link: is that song already in pCloud?
     python3 pcloud.py playlists                list your playlists
     python3 pcloud.py folder [PATH]            show or change the upload folder (default: /My Music)
-    python3 pcloud.py whoami                   check the saved login
+    python3 pcloud.py login                    sign in (saves a login token, never your password)
+    python3 pcloud.py whoami                   show the saved login
     python3 pcloud.py logout                   forget the saved login
 
 Standard library only, so it runs as-is in Termux, on Windows and on macOS.
@@ -15,14 +18,20 @@ Standard library only, so it runs as-is in Termux, on Windows and on macOS.
 import argparse
 import getpass
 import hashlib
+import http.client
 import json
 import mimetypes
 import os
+import re
 import sys
+import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+
+VERSION = "2026.12.03"  # shown by "check", so it is clear which copy of the script a phone runs
 
 CONFIG_FILE = os.environ.get("YT2PCLOUD_CONFIG") or os.path.join(
     os.path.expanduser("~"), ".config", "yt2pcloud", "pcloud.json"
@@ -34,15 +43,32 @@ DEFAULT_FOLDER = "/My Music"
 # error 2321, which names the right host.
 HOSTS = [h for h in os.environ.get("YT2PCLOUD_HOSTS", "eapi.pcloud.com,api.pcloud.com").split(",") if h]
 SCHEME = os.environ.get("YT2PCLOUD_SCHEME", "https")
-TOKEN_LIFETIME = 365 * 24 * 3600  # one year, the same as pCloud's own Python SDK asks for
+OEMBED = os.environ.get("YT2PCLOUD_OEMBED", "https://www.youtube.com/oembed")
+DEBUG = bool(os.environ.get("YT2PCLOUD_DEBUG"))
+
+# A login token dies on whichever comes first: its age, or how long it went unused.
+# pCloud's default for "unused" is 31 days, which is how a phone gets signed out
+# by itself; ask for the longest pCloud allows for both.
+TOKEN_LIFETIME = 730 * 24 * 3600  # authexpire: two years
+TOKEN_IDLE_LIFETIME = 62 * 24 * 3600  # authinactiveexpire: two months without any use
 DEVICE = "yt2pcloud"
 OS_ID = {"win32": 5, "darwin": 6}.get(sys.platform, 7)  # pCloud's own client: 5 Windows, 6 macOS, 7 Linux
+SIGN_IN_TRIES = 3
 
-LOGIN_EXPIRED = {1000, 2000, 2094, 2095}  # "log in required/failed", "invalid token"
+LOGIN_REQUIRED = 1000
 LOGIN_FAILED = 2000
+LOGIN_EXPIRED = {1000, 2000, 2094, 2095}  # "log in required/failed", "invalid token"
+NO_SUCH_FOLDER = {2002, 2005}
 TWO_FACTOR_NEEDED = 2297
 WRONG_REGION = 2321
+TOO_MANY_TRIES = 4000
 NETWORK = -1
+
+ALREADY_THERE = 3  # exit code of "seen": the song is in pCloud and should not be downloaded again
+
+AUDIO_EXTENSIONS = {".m4a", ".mp3", ".opus", ".ogg", ".oga", ".flac", ".wav", ".aac", ".wma", ".aiff", ".aif",
+                    ".amr", ".mka", ".weba", ".mp4", ".webm", ".3gp"}
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 
 
 class PCloudError(Exception):
@@ -50,51 +76,94 @@ class PCloudError(Exception):
         super().__init__(message)
         self.result = result
         self.response = response or {}
+        self.password_accepted = False  # True when the password was right and a later step failed
+
+
+class NoAnswer(PCloudError):
+    """A question could not be asked: the input ended (no keyboard, or a script ran out of answers)."""
 
 
 # --- HTTP ---------------------------------------------------------------------
 
-def _call(host, method, params=None, upload=None, timeout=120):
+TRACE = []  # what pCloud was asked and how it answered; never a password, a code or a token
+
+
+def _note(host, what, outcome):
+    TRACE.append(f"{host} {what} -> {outcome}")
+    if DEBUG:
+        print(f"  [{TRACE[-1]}]", file=sys.stderr)
+
+
+def _call(host, method, params=None, upload=None, timeout=120, post=False, label=None, progress=None):
     """Call a pCloud API method and return its JSON. Raises PCloudError."""
     url = f"{SCHEME}://{host}/{method}"
     params = {k: v for k, v in (params or {}).items() if v is not None}
-    if upload is None:
-        request = urllib.request.Request(url + "?" + urllib.parse.urlencode(params))
+    if upload is not None:
+        body, length, content_type = _multipart(params, upload, progress)
+        request = urllib.request.Request(url, data=body, headers={"Content-Type": content_type,
+                                                                  "Content-Length": str(length)})
+    elif post:  # sign-in details travel in the body, not in the address, which servers tend to log
+        request = urllib.request.Request(url, data=urllib.parse.urlencode(params).encode())
     else:
-        body, content_type = _multipart(params, upload)
-        request = urllib.request.Request(url, data=body, headers={"Content-Type": content_type})
+        request = urllib.request.Request(url + "?" + urllib.parse.urlencode(params))
+    label = label or method
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = json.load(response)
-    except (urllib.error.URLError, OSError) as e:
-        reason = getattr(e, "reason", e)
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+    except urllib.error.HTTPError as e:
+        _note(host, label, f"HTTP {e.code}")
+        raise PCloudError(NETWORK, f"pCloud answered {method} with HTTP error {e.code}. Try again in a few minutes.")
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        reason = getattr(e, "reason", None) or e
+        _note(host, label, f"no answer ({reason})")
         raise PCloudError(NETWORK, f"Could not reach pCloud ({reason}). Check the internet connection.")
     except ValueError:
+        _note(host, label, "unreadable answer")
         raise PCloudError(NETWORK, f"pCloud sent an unreadable answer to {method}.")
-    if data.get("result", 0) != 0:
-        raise PCloudError(data["result"], data.get("error", f"error {data['result']}"), data)
+    result = data.get("result", 0)
+    if result != 0:
+        _note(host, label, f"{result} {data.get('error', '')}".strip())
+        raise PCloudError(result, data.get("error", f"error {result}"), data)
+    _note(host, label, "ok")
     return data
 
 
-def _multipart(fields, path):
-    """Build a multipart/form-data body: the fields first, then the file."""
+def _multipart(fields, path, progress=None):
+    """A multipart/form-data upload of path, read from disk a piece at a time.
+
+    Returns (body, length, content type). A long recording never has to fit in memory.
+    """
     boundary = uuid.uuid4().hex
     filename = os.path.basename(path)
     quoted = filename.replace('"', "%22").replace("\r", "%0D").replace("\n", "%0A")
     content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-    chunks = []
-    for key, value in fields.items():
-        chunks.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
-        )
-    chunks.append(
+    head = b"".join(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
+        for key, value in fields.items()
+    ) + (
         f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{quoted}"\r\n'
         f"Content-Type: {content_type}\r\n\r\n".encode()
     )
-    with open(path, "rb") as f:
-        chunks.append(f.read())
-    chunks.append(f"\r\n--{boundary}--\r\n".encode())
-    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+    tail = f"\r\n--{boundary}--\r\n".encode()
+    size = os.path.getsize(path)
+
+    def body():
+        yield head
+        sent = 0
+        with open(path, "rb") as f:
+            while sent < size:
+                chunk = f.read(min(256 * 1024, size - sent))
+                if not chunk:
+                    raise OSError(f"{filename} got shorter while it was being uploaded")
+                yield chunk
+                sent += len(chunk)
+                if progress:
+                    progress(sent, size)
+        yield tail
+
+    return body(), len(head) + size + len(tail), f"multipart/form-data; boundary={boundary}"
 
 
 # --- Saved settings -------------------------------------------------------------
@@ -102,7 +171,8 @@ def _multipart(fields, path):
 def load_config():
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
-            return json.load(f)
+            config = json.load(f)
+        return config if isinstance(config, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -116,7 +186,7 @@ def save_config(config):
     os.replace(tmp, CONFIG_FILE)
 
 
-# --- Logging in -----------------------------------------------------------------
+# --- Signing in -----------------------------------------------------------------
 
 def _password_digest(email, password, digest):
     # pCloud's digest login: the password itself never leaves the device.
@@ -128,92 +198,191 @@ def _ask(prompt):
     try:
         return input(prompt)
     except EOFError:
-        raise PCloudError(LOGIN_FAILED, "No answer could be read (is this running without a keyboard?).")
+        raise NoAnswer(LOGIN_FAILED, "No answer could be read (is this running without a keyboard?).")
 
 
-def _two_factor(host, email, password, deviceid, response):
-    # userinfo answers 2297 without the token that tfa_login needs. pCloud's own
-    # client logs in with the undocumented "login" method instead, which sends it.
-    if not response.get("token"):
-        digest = _call(host, "getdigest")["digest"]
-        try:
-            return _call(host, "login", {
-                "getauth": 1, "username": email, "digest": digest,
-                "passworddigest": _password_digest(email, password, digest),
-                "authexpire": TOKEN_LIFETIME, "device": DEVICE, "deviceid": deviceid, "os": OS_ID,
-            })
-        except PCloudError as e:
-            if e.result != TWO_FACTOR_NEEDED:
-                raise
-            response = e.response
+def _yes(answer):
+    return answer.strip().lower() in ("y", "yes", "s", "si", "sí")
+
+
+def _read_password(visible):
+    if visible:
+        return _ask("pCloud password (shown as you type): ")
+    if not sys.stdin.isatty():  # piped in by a script or a test: there is no screen to hide it from
+        return _ask("pCloud password: ")
+    try:
+        return getpass.getpass("pCloud password (not shown): ")
+    except EOFError:
+        raise NoAnswer(LOGIN_FAILED, "No password could be read.")
+
+
+def _plain_password_allowed(host):
+    # The password itself may only travel encrypted (or to a test server on this machine).
+    return SCHEME == "https" or host.split(":")[0] in ("127.0.0.1", "localhost")
+
+
+def _two_factor(host, deviceid, response):
+    """Finish a sign-in that needs a two-factor code. response is pCloud's 2297 answer."""
     token = response.get("token")
     if not token:
         raise PCloudError(TWO_FACTOR_NEEDED, "pCloud asked for a two-factor code but sent no login token "
                                              f"(its answer had: {', '.join(sorted(response))}).")
     if response.get("tfatype") == 1:
         try:
-            _call(host, "tfa_sendcodeviasms", {"token": token})
+            _call(host, "tfa_sendcodeviasms", {"token": token}, post=True)
             print("pCloud sent you a login code by SMS.")
         except PCloudError as e:
             print(f"pCloud could not send the SMS ({e}).")
         prompt = "SMS code: "
     else:
         prompt = "Code from your authenticator app: "
-    code = _ask(prompt).strip().replace(" ", "")
-    return _call(host, "tfa_login", {
-        "token": token, "code": code, "trustdevice": 1, "getauth": 1,
-        "authexpire": TOKEN_LIFETIME, "device": DEVICE, "deviceid": deviceid, "os": OS_ID,
-    })
+    refusal = None
+    for tries_left in reversed(range(SIGN_IN_TRIES)):
+        try:
+            code = _ask(prompt).strip().replace(" ", "")
+        except NoAnswer:
+            if refusal:
+                raise refusal  # nothing more to read: report what pCloud said about the last code
+            raise
+        try:
+            return _call(host, "tfa_login", {
+                "token": token, "code": code, "trustdevice": 1, "getauth": 1,
+                "authexpire": TOKEN_LIFETIME, "authinactiveexpire": TOKEN_IDLE_LIFETIME,
+                "device": DEVICE, "deviceid": deviceid, "os": OS_ID,
+            }, post=True)
+        except PCloudError as e:
+            if e.result == NETWORK or not tries_left:
+                raise
+            refusal = e
+            print(f"pCloud did not accept that code ({e}). Type the newest code.")
+    raise refusal
 
 
-def login(email=None, password=None):
-    """Log in, save the token, and return (host, token)."""
-    email = (email or _ask("pCloud email: ")).strip()
-    if password is None:
-        if sys.stdin.isatty():
-            try:
-                password = getpass.getpass("pCloud password (not shown): ")
-            except EOFError:
-                raise PCloudError(LOGIN_FAILED, "No password could be read.")
-        else:  # piped in by a script or a test: there is no screen to hide it from
-            password = _ask("pCloud password: ")
+def _sign_in(host, email, password, deviceid, plain):
+    """One sign-in request to one server. Returns pCloud's answer, which holds the token."""
+    # "login" is the method pCloud's own apps sign in with. It still takes the digest
+    # form; general methods such as userinfo stopped accepting it (see CLAUDE.md).
+    params = {"getauth": 1, "username": email, "authexpire": TOKEN_LIFETIME,
+              "authinactiveexpire": TOKEN_IDLE_LIFETIME, "device": DEVICE, "deviceid": deviceid, "os": OS_ID}
+    if plain:
+        params["password"] = password
+    else:
+        digest = _call(host, "getdigest")["digest"]
+        params.update({"digest": digest, "passworddigest": _password_digest(email, password, digest)})
+    try:
+        answer = _call(host, "login", params, post=True, label="login (password)" if plain else "login (digest)")
+    except PCloudError as e:
+        if e.result != TWO_FACTOR_NEEDED:
+            raise
+        try:
+            answer = _two_factor(host, deviceid, e.response)
+        except PCloudError as later:
+            later.password_accepted = True
+            raise
+    if not answer.get("auth"):
+        error = PCloudError(LOGIN_FAILED, "pCloud accepted the sign-in but sent no login token "
+                                          f"(its answer had: {', '.join(sorted(answer))}).")
+        error.password_accepted = True
+        raise error
+    return answer
 
-    deviceid = load_config().get("deviceid") or uuid.uuid4().hex  # the same id lets "trust this device" stick
-    hosts, tried, last_error, rejected = list(HOSTS), set(), None, False
+
+def _sign_in_somewhere(email, password, deviceid, hosts, plain):
+    """Try one password on the servers in turn. Returns (host, answer) or raises pCloud's refusal."""
+    hosts, tried, refusal = list(hosts), set(), None
     while hosts:
         host = hosts.pop(0)
         if host in tried:
             continue
         tried.add(host)
         try:
-            digest = _call(host, "getdigest")["digest"]
-            result = _call(host, "userinfo", {
-                "getauth": 1, "logout": 1, "username": email, "digest": digest,
-                "passworddigest": _password_digest(email, password, digest),
-                "authexpire": TOKEN_LIFETIME, "device": DEVICE,
-            })
+            return host, _sign_in(host, email, password, deviceid, plain)
         except PCloudError as e:
+            if e.password_accepted:
+                raise
             if e.result == WRONG_REGION:
                 right_host = (e.response.get("location") or {}).get("api")
                 if right_host:
                     hosts.insert(0, right_host)
-                last_error = e
-                continue
-            if e.result == TWO_FACTOR_NEEDED:
-                result = _two_factor(host, email, password, deviceid, e.response)
-            elif e.result == LOGIN_FAILED:
-                # wrong password, or an account in the other region: try the other host
-                last_error, rejected = e, True
-                continue
-            else:
+            elif e.result != LOGIN_FAILED:
                 raise
+            # 2000 is a wrong password, or an account that lives in the other region: try the next host.
+            # In the end "wrong password" is the answer to report, not "wrong region".
+            if refusal is None or e.result == LOGIN_FAILED:
+                refusal = e
+    raise refusal or PCloudError(NETWORK, "No pCloud server answered.")
+
+
+def _try_password(email, password, deviceid, hosts, plain_first, both_ways):
+    """Try one typed password. Returns (host, answer, the way that worked)."""
+    ways = ["password", "digest"] if plain_first else ["digest", "password"]
+    refusals = []
+    for way in ways:
+        plain = way == "password"
+        if plain and not all(_plain_password_allowed(h) for h in hosts):
+            continue
+        if refusals and refusals[-1].result == LOGIN_FAILED and not both_ways:
+            break  # a plain "no": the other way would only be a second wrong try
+        for candidate in dict.fromkeys((password, password.strip())):  # as typed, then without stray spaces
+            try:
+                host, answer = _sign_in_somewhere(email, candidate, deviceid, hosts, plain)
+                return host, answer, way
+            except PCloudError as e:
+                if e.password_accepted or e.result in (NETWORK, TOO_MANY_TRIES):
+                    raise
+                refusals.append(e)
+                if e.result != LOGIN_FAILED:
+                    break  # not a "wrong password" answer, so spaces are not the problem
+    raise next((e for e in refusals if e.result == LOGIN_FAILED), refusals[-1])
+
+
+def login():
+    """Sign in, save the login token, and return (host, token)."""
+    config = load_config()
+    deviceid = config.get("deviceid") or uuid.uuid4().hex  # the same id lets "trust this device" stick
+    email = config.get("email") or ""
+    visible, refused, refusal = False, False, None
+    for attempt in range(SIGN_IN_TRIES):
+        try:
+            hint = f" (Enter for {email})" if email else ""
+            email = _ask(f"pCloud email{hint}: ").strip() or email
+            password = _read_password(visible)
+        except NoAnswer:
+            if refusal:
+                raise refusal  # nothing more to read: report what pCloud said about the last try
+            raise
+        if not email or not password:
+            refusal = PCloudError(LOGIN_FAILED, "Both the email and the password are needed.")
+            print("Both the email and the password are needed.")
+            continue
+        # An account that signed in here before lives on the saved server: do not knock on the other one.
+        same_account = email.lower() == (config.get("email") or "").lower() and config.get("host")
+        hosts = [config["host"]] if same_account else list(HOSTS)
+        try:
+            host, answer, way = _try_password(
+                email, password, deviceid, hosts,
+                plain_first=bool(same_account) and config.get("signin") == "password",
+                both_ways=refused)
+        except PCloudError as e:
+            if e.result != LOGIN_FAILED or e.password_accepted:
+                raise
+            refused = True
+            refusal = PCloudError(LOGIN_FAILED, "pCloud did not accept that email and password.")
+            if attempt == SIGN_IN_TRIES - 1:
+                break
+            print(f"pCloud did not accept the password for {email} "
+                  f"(what was typed is {len(password)} characters long).")
+            try:
+                visible = _ask("Try again and see the password while you type it? [Y/n] ").strip().lower() \
+                    not in ("n", "no")
+            except NoAnswer:
+                raise refusal
+            continue
         config = load_config()
-        config.update({"host": host, "auth": result["auth"], "email": email, "deviceid": deviceid})
+        config.update({"host": host, "auth": answer["auth"], "email": email, "deviceid": deviceid, "signin": way})
         save_config(config)
-        return host, result["auth"]
-    if rejected:
-        raise PCloudError(LOGIN_FAILED, "pCloud did not accept that email and password.")
-    raise last_error or PCloudError(NETWORK, "No pCloud server answered.")
+        return host, answer["auth"]
+    raise refusal
 
 
 # --- The things we do with pCloud --------------------------------------------------
@@ -224,21 +393,27 @@ class PCloud:
         self.host = config.get("host")
         self.auth = config.get("auth")
         self.folder = config.get("folder", DEFAULT_FOLDER)
+        self.may_ask = True  # False: never stop to ask for the password (quick checks)
+        self.timeout = 120
 
-    def call(self, method, params=None, upload=None):
+    def call(self, method, params=None, upload=None, progress=None):
         if not self.auth:
-            print("You are not logged in to pCloud yet.")
+            if not self.may_ask:
+                raise PCloudError(LOGIN_REQUIRED, "Not signed in to pCloud.")
+            print("You are not signed in to pCloud yet.")
             self.host, self.auth = login()
         try:
-            return _call(self.host, method, {**(params or {}), "auth": self.auth}, upload)
+            return _call(self.host, method, {**(params or {}), "auth": self.auth}, upload, self.timeout,
+                         progress=progress)
         except PCloudError as e:
-            if e.result not in LOGIN_EXPIRED:
+            if e.result not in LOGIN_EXPIRED or not self.may_ask:
                 raise
-            print("Your pCloud login has expired. Log in again.")
+            print("Your pCloud login has expired. Sign in again.")
             self.host, self.auth = login()
-            return _call(self.host, method, {**(params or {}), "auth": self.auth}, upload)
+            return _call(self.host, method, {**(params or {}), "auth": self.auth}, upload, self.timeout,
+                         progress=progress)
 
-    def upload(self, path):
+    def upload(self, path, progress=None):
         """Upload path into the upload folder. Returns (fileid, uploaded_now)."""
         name = os.path.basename(path)
         size = os.path.getsize(path)
@@ -254,8 +429,28 @@ class PCloud:
         result = self.call("uploadfile", {
             "folderid": folderid, "nopartial": 1, "renameifexists": 1,
             "mtime": int(os.path.getmtime(path)),
-        }, upload=path)
+        }, upload=path, progress=progress)
         return result["metadata"][0]["fileid"], True
+
+    def library(self):
+        """Every file in the upload folder and its sub-folders: pCloud's details of each, plus its "path"."""
+        try:
+            top = self.call("listfolder", {"path": self.folder, "recursive": 1,
+                                           "timeformat": "timestamp"})["metadata"]
+        except PCloudError as e:
+            if e.result in NO_SUCH_FOLDER:
+                return []  # nothing was ever uploaded
+            raise
+        files, todo = [], [(self.folder.rstrip("/"), top)]
+        while todo:
+            path, folder = todo.pop()
+            for item in folder.get("contents") or []:
+                item_path = f"{path}/{item.get('name', '')}"
+                if item.get("isfolder"):
+                    todo.append((item_path, item))
+                else:
+                    files.append({**item, "path": item_path})
+        return files
 
     def playlists(self):
         collections = self.call("collection_list", {"type": 1}).get("collections", [])
@@ -273,29 +468,207 @@ class PCloud:
         })
 
 
+# --- Is it already in pCloud? ---------------------------------------------------------
+
+def name_key(name):
+    """What names are compared by: only their letters and digits.
+
+    yt-dlp cannot keep every character of a title in a file name ("Song: Live?" is saved
+    as "Song： Live？"), so the title and the file name are compared without punctuation.
+    """
+    text = unicodedata.normalize("NFKC", name).casefold()
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+def _song_key(filename):
+    stem, extension = os.path.splitext(filename)
+    return name_key(stem if extension.lower() in AUDIO_EXTENSIONS else filename)
+
+
+def _is_audio(filename):
+    return os.path.splitext(filename)[1].lower() in AUDIO_EXTENSIONS
+
+
+def _matches(library, key):
+    return [f for f in library if key and _song_key(f.get("name", "")) == key]
+
+
+def _describe(item):
+    """A pCloud file in one line: where it is, how big, when it was uploaded."""
+    details = []
+    if isinstance(item.get("size"), int):
+        details.append(f"{item['size'] / 1e6:.1f} MB")
+    try:
+        t = time.localtime(int(item["created"]))
+        details.append(f"uploaded {t.tm_mday} {MONTHS[t.tm_mon - 1]} {t.tm_year}")
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        pass
+    where = item.get("path") or item.get("name") or "?"
+    return where + (f" ({', '.join(details)})" if details else "")
+
+
+def _library_without_asking(cloud):
+    """The files in the upload folder, or None when pCloud cannot be asked without signing in first."""
+    if not cloud.auth:
+        return None
+    may_ask, timeout = cloud.may_ask, cloud.timeout
+    cloud.may_ask, cloud.timeout = False, 20
+    try:
+        return cloud.library()
+    except PCloudError:
+        return None
+    finally:
+        cloud.may_ask, cloud.timeout = may_ask, timeout
+
+
+def video_id(url):
+    """The video id in a YouTube link, or None for any other address."""
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    for prefix in ("www.", "m.", "music."):
+        if host.startswith(prefix):
+            host = host[len(prefix):]
+    if host == "youtu.be":
+        candidate = parts.path.strip("/").split("/")[0]
+    elif host in ("youtube.com", "youtube-nocookie.com"):
+        if parts.path.rstrip("/") == "/watch":
+            candidate = (urllib.parse.parse_qs(parts.query).get("v") or [""])[0]
+        else:
+            found = re.match(r"/(?:shorts|live|embed|v)/([^/?#]+)", parts.path)
+            candidate = found.group(1) if found else ""
+    else:
+        return None
+    return candidate if re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate) else None
+
+
+def youtube_title(video, timeout=8):
+    """A video's title from YouTube's quick lookup (oEmbed), or None. Much faster than yt-dlp."""
+    query = urllib.parse.urlencode({"format": "json", "url": f"https://www.youtube.com/watch?v={video}"})
+    request = urllib.request.Request(f"{OEMBED}?{query}", headers={"Accept-Language": "en",
+                                                                 "User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            title = json.load(response).get("title")
+        return title if isinstance(title, str) and title.strip() else None
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError, AttributeError):
+        return None
+
+
 # --- Commands ------------------------------------------------------------------------
 
 def _upload_all(cloud, paths):
+    show_progress = sys.stdout.isatty()
+
+    def progress(sent, size):
+        print(f"\r  {sent * 100 // max(size, 1)}%", end="", flush=True)
+
     fileids = []
     for path in paths:
         name = os.path.basename(path)
         print(f"Uploading {name} ...", flush=True)
-        fileid, uploaded = cloud.upload(path)
-        print("  done" if uploaded else f"  already in {cloud.folder}, using that copy")
+        fileid, uploaded = cloud.upload(path, progress if show_progress else None)
+        start = "\r" if show_progress and uploaded else ""
+        print(f"{start}  done" if uploaded else f"  already in {cloud.folder}, using that copy")
         fileids.append(fileid)
     return fileids
 
 
-def cmd_ask(cloud, paths):
-    what = os.path.basename(paths[0]) if len(paths) == 1 else f"these {len(paths)} files"
-    answer = _ask(f"\nUpload {what} to pCloud {cloud.folder}? [y/N] ").strip().lower()
-    if answer not in ("y", "yes", "s", "si", "sí"):
-        print("Not uploaded. The file stays on the phone.")
-        return
-    fileids = _upload_all(cloud, paths)
+def _pick_files():
+    """Let the user choose audio files that are already on the device. Returns their paths."""
+    home = os.path.expanduser("~")
+    shared = os.path.join(home, "storage", "shared")
+    folders = os.environ.get("YT2PCLOUD_PICK_DIRS")
+    folders = folders.split(os.pathsep) if folders else [
+        os.environ.get("YT2PCLOUD_DOWNLOAD_DIR") or "",
+        os.path.join(shared, "Music"), os.path.join(shared, "Podcasts"), os.path.join(shared, "Download"),
+        os.path.join(shared, "Recordings"), os.path.join(home, "downloads"),
+    ]
+    found = {}
+    for top in [f for f in folders if f and os.path.isdir(f)]:
+        for folder, subfolders, names in os.walk(top):
+            depth = os.path.relpath(folder, top).count(os.sep) + 1 if folder != top else 0
+            subfolders[:] = [] if depth >= 3 else [d for d in subfolders if not d.startswith(".")]
+            for name in names:
+                path = os.path.join(folder, name)
+                if _is_audio(name) and not name.startswith("."):
+                    try:
+                        found[os.path.realpath(path)] = (os.path.getmtime(path), path)
+                    except OSError:
+                        pass
+    files = [path for _, path in sorted(found.values(), reverse=True)]
+    if not files:
+        print("No audio files were found on this device. Give the file's path: pcloud.py ask FILE")
+        return []
+    shown, heading = files[:15], "The newest audio files on this device:"
+    while True:
+        print(heading)
+        for number, path in enumerate(shown, 1):
+            print(f"  {number}) {os.path.basename(path)}   [{os.path.basename(os.path.dirname(path))}]")
+        choice = _ask("Number (several: 1,3), a word to search for, or Enter to cancel: ").strip()
+        if not choice:
+            return []
+        parts = [p for p in choice.replace(" ", "").split(",") if p]
+        if all(p.isdigit() for p in parts):
+            picked = [shown[int(p) - 1] for p in parts if 1 <= int(p) <= len(shown)]
+            if picked:
+                return picked
+            print("That number is not in the list.")
+            continue
+        key = name_key(choice)
+        hits = [path for path in files if key and key in name_key(os.path.basename(path))]
+        if hits:
+            shown, heading = hits[:15], f"Audio files with \"{choice}\" in the name:"
+        else:
+            print(f"No audio file has \"{choice}\" in its name.")
 
+
+def cmd_ask(cloud, paths):
+    if not paths:
+        paths = _pick_files()
+        if not paths:
+            return
+    # Is it in pCloud already? Looked up first, but only if that needs no sign-in.
+    library = _library_without_asking(cloud) or []
+    same, similar, fresh = {}, {}, []  # path -> the pCloud file it matches
+    for path in paths:
+        name, size = os.path.basename(path), os.path.getsize(path)
+        twins = _matches(library, _song_key(name))
+        exact = next((f for f in twins if f.get("name") == name and f.get("size") == size), None)
+        if exact:
+            same[path] = exact
+            print(f"Already in pCloud: {_describe(exact)}")
+        elif twins:
+            similar[path] = twins[0]
+            print(f"A song with this name is already in pCloud: {_describe(twins[0])}")
+        else:
+            fresh.append(path)
+
+    fileids = [f["fileid"] for f in same.values()]
+    to_upload = fresh + list(similar)
+    if to_upload:
+        what = os.path.basename(to_upload[0]) if len(to_upload) == 1 else f"these {len(to_upload)} files"
+        if fresh:
+            question = f"\nUpload {what} to pCloud {cloud.folder}? [y/N] "
+        else:
+            question = f"\nUpload {what} again, as a second copy? [y/N] "
+        if _yes(_ask(question)):
+            fileids += _upload_all(cloud, to_upload)
+        else:
+            fileids += [f["fileid"] for f in similar.values()]
+            if not fileids:
+                print("Not uploaded. The file stays on the phone.")
+                return
+            print("Not uploaded again. Using what is already in pCloud.")
+
+    _choose_playlists(cloud, fileids)
+
+
+def _choose_playlists(cloud, fileids, question="Add to a playlist?"):
     playlists = cloud.playlists()
-    print("\nAdd to a playlist?")
+    print(f"\n{question}")
     for number, playlist in enumerate(playlists, 1):
         print(f"  {number}) {playlist['name']}")
     print("  n) New playlist")
@@ -330,6 +703,74 @@ def cmd_send(cloud, paths, playlist_names):
         print(f"  added to {playlist['name']}" if ok else f"  could not add to {playlist['name']}")
 
 
+def cmd_find(cloud, words):
+    key = name_key(" ".join(words))
+    hits = [f for f in cloud.library() if key and key in _song_key(f.get("name", ""))]
+    for item in sorted(hits, key=lambda f: f.get("name", "").casefold()):
+        print(_describe(item))
+    if not hits:
+        print(f"Nothing in pCloud {cloud.folder} has that in its name.")
+        return 1
+    return 0
+
+
+def cmd_seen(cloud, url):
+    """Before a download. Returns ALREADY_THERE if the song is in pCloud and is not wanted again, else 0.
+
+    Never asks for the password and never fails: a download must not depend on this check.
+    """
+    video = video_id(url)
+    if not video or not cloud.auth:
+        return 0
+    title = youtube_title(video)
+    if not title:
+        return 0
+    cloud.may_ask, cloud.timeout = False, 20
+    try:
+        twins = _matches(cloud.library(), name_key(title))
+    except PCloudError as e:
+        if e.result in LOGIN_EXPIRED:
+            print("Your pCloud login has expired: it will ask you to sign in before uploading.")
+        return 0
+    if not twins:
+        print(f"Not in pCloud yet: {title}")
+        return 0
+    print(f"Already in pCloud: {_describe(twins[0])}")
+    try:
+        if _yes(_ask("Download it again anyway? [y/N] ")):
+            return 0
+        print("Not downloaded again.")
+        _choose_playlists(cloud, [twins[0]["fileid"]], "Add the copy in pCloud to a playlist?")
+    except NoAnswer:
+        pass
+    except PCloudError as e:
+        print(f"pCloud: {e}")
+    return ALREADY_THERE
+
+
+def cmd_check(cloud):
+    """Test the sign-in, signing in again if it is needed, and try what the share script needs."""
+    print(f"yt2pcloud {VERSION}")
+    info = None
+    if cloud.auth:
+        try:
+            info = _call(cloud.host, "userinfo", {"auth": cloud.auth})
+        except PCloudError as e:
+            if e.result not in LOGIN_EXPIRED:
+                raise
+            print(f"The saved pCloud login no longer works (pCloud says: {e} Code {e.result}).")
+    else:
+        print("No pCloud login is saved on this device.")
+    if info is None:
+        print("Sign in now.")
+        cloud.host, cloud.auth = login()
+        info = _call(cloud.host, "userinfo", {"auth": cloud.auth})
+    print(f"Signed in to pCloud as {info.get('email')} (server {cloud.host}).")
+    songs = [f for f in cloud.library() if _is_audio(f.get("name", ""))]
+    print(f"Upload folder {cloud.folder}: {len(songs)} songs. Playlists: {len(cloud.playlists())}.")
+    print("All good.")
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         try:  # song titles can have characters a Windows console cannot print
@@ -337,19 +778,29 @@ def main(argv=None):
         except (AttributeError, ValueError):
             pass
     parser = argparse.ArgumentParser(description="Upload songs to pCloud and add them to playlists.")
-    sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("login", help="log in once")
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("check", help="test the pCloud sign-in, and sign in again if needed")
+    sub.add_parser("login", help="sign in")
     sub.add_parser("logout", help="forget the saved login")
-    sub.add_parser("whoami", help="check the saved login")
+    sub.add_parser("whoami", help="show the saved login")
     sub.add_parser("playlists", help="list your playlists")
     folder = sub.add_parser("folder", help="show or change the upload folder")
     folder.add_argument("path", nargs="?")
-    ask = sub.add_parser("ask", help="ask before uploading, then pick playlists")
-    ask.add_argument("files", nargs="+")
+    ask = sub.add_parser("ask", aliases=["upload"], help="ask before uploading, then pick playlists")
+    ask.add_argument("files", nargs="*", help="leave out to pick from the newest audio files on the device")
     send = sub.add_parser("send", help="upload without questions")
     send.add_argument("files", nargs="+")
     send.add_argument("-p", "--playlist", action="append", default=[], help="playlist to add to (repeatable)")
+    find = sub.add_parser("find", help="look for a song in the upload folder by words of its name")
+    find.add_argument("words", nargs="+")
+    seen = sub.add_parser("seen", help="before a download: is this YouTube link already in pCloud?")
+    seen.add_argument("url")
     args = parser.parse_args(argv)
+    if not args.command:  # just "pcloud": show what it can do
+        print(__doc__.strip())
+        return 0
+    if args.command == "upload":
+        args.command = "ask"
 
     try:
         if args.command in ("ask", "send"):
@@ -357,9 +808,11 @@ def main(argv=None):
             if missing:
                 raise PCloudError(0, f"File not found: {', '.join(missing)}")
         cloud = PCloud()
-        if args.command == "login":
+        if args.command == "check":
+            cmd_check(cloud)
+        elif args.command == "login":
             host, _ = login()
-            print(f"Logged in ({host}). Uploads go to {cloud.folder}.")
+            print(f"Signed in ({host}). Uploads go to {cloud.folder}.")
         elif args.command == "logout":
             if cloud.auth:
                 try:
@@ -372,7 +825,7 @@ def main(argv=None):
             print("Logged out.")
         elif args.command == "whoami":
             if not cloud.auth:
-                raise PCloudError(LOGIN_FAILED, "Not logged in. Run: python3 pcloud.py login")
+                raise PCloudError(LOGIN_FAILED, "Not signed in. Run: python3 pcloud.py check")
             info = _call(cloud.host, "userinfo", {"auth": cloud.auth})
             print(f"{info.get('email')} on {cloud.host}. Uploads go to {cloud.folder}.")
         elif args.command == "playlists":
@@ -391,8 +844,22 @@ def main(argv=None):
             cmd_ask(cloud, args.files)
         elif args.command == "send":
             cmd_send(cloud, args.files, args.playlist)
+        elif args.command == "find":
+            return cmd_find(cloud, args.words)
+        elif args.command == "seen":
+            return cmd_seen(cloud, args.url)
     except PCloudError as e:
+        if args.command == "seen":
+            return 0  # never in the way of a download
         print(f"pCloud: {e}", file=sys.stderr)
+        if e.result == TOO_MANY_TRIES:
+            print("pCloud is refusing sign-ins from this connection for now, after too many tries. Wait an hour, "
+                  "or switch between Wi-Fi and mobile data, then try again.", file=sys.stderr)
+        if args.command in ("check", "login") and TRACE:
+            print("\nWhat was tried (no password in it, safe to copy to Claude):", file=sys.stderr)
+            print(f"  yt2pcloud {VERSION}, Python {sys.version.split()[0]}, {sys.platform}", file=sys.stderr)
+            for line in TRACE:
+                print(f"  {line}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print()

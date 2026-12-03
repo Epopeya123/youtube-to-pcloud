@@ -26,25 +26,45 @@ if [ ! -f "$SETTINGS" ]; then
     # shellcheck disable=SC2016  # $HOME is meant to stay literal; it expands when the file is read
     printf 'DOWNLOAD_DIR="$HOME/storage/shared/%s"\n' "$dir" > "$SETTINGS"
 fi
-# Point the share script at this copy of the repo.
+# Point the scripts at this copy of the repo.
 sed -i '/^YT2PCLOUD_HOME=/d' "$SETTINGS"
 printf 'YT2PCLOUD_HOME="%s"\n' "$HERE" >> "$SETTINGS"
 
-if [ -f "$OPENER" ] && ! cmp -s "$OPENER" "$HERE/termux-url-opener"; then
-    cp "$OPENER" "$OPENER.bak"
-    echo "== Previous share script saved as $OPENER.bak"
+# The scripts Termux runs when something is shared to it: a link (url-opener) or a file (file-editor).
+for hook in termux-url-opener termux-file-editor; do
+    target="$HOME/bin/$hook"
+    # A script of your own that was there before is kept; an older copy of ours is simply replaced.
+    if [ -f "$target" ] && ! grep -q "yt2pcloud/install.sh" "$target"; then
+        backup="$target.bak"
+        [ -e "$backup" ] && backup="$target.$(date +%Y%m%d-%H%M%S).bak"
+        cp "$target" "$backup"
+        echo "== Previous $hook saved as $backup"
+    fi
+    cp "$HERE/$hook" "$target"
+    chmod +x "$target"
+done
+
+# The short command: "pcloud check", "pcloud upload", ... from anywhere in Termux.
+if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/bin" ] && [ -w "$PREFIX/bin" ]; then
+    if [ ! -e "$PREFIX/bin/pcloud" ] || grep -q "yt2pcloud/install.sh" "$PREFIX/bin/pcloud"; then
+        cp "$HERE/pcloud.sh" "$PREFIX/bin/pcloud"
+        chmod +x "$PREFIX/bin/pcloud"
+    fi
 fi
-cp "$HERE/termux-url-opener" "$OPENER"
-chmod +x "$OPENER"
 
 # shellcheck source=/dev/null
 echo "== Downloads go to: $(. "$SETTINGS"; echo "$DOWNLOAD_DIR")"
-if python3 "$HERE/pcloud.py" whoami >/dev/null 2>&1; then
-    python3 "$HERE/pcloud.py" whoami
-else
-    echo "== Log in to pCloud once (your password is not saved, only a login token)"
-    python3 "$HERE/pcloud.py" login
+echo "== Checking the pCloud sign-in (your password is not saved, only a login token)"
+if ! python3 "$HERE/pcloud.py" check; then
+    echo
+    echo "Everything is installed, but the pCloud sign-in did not work."
+    echo "Copy the lines above to Claude, or try again with: pcloud check"
+    exit 1
 fi
 
 echo
-echo "All set. Share a YouTube link to Termux to try it."
+echo "All set."
+echo "  Share a YouTube link to Termux: it downloads, then asks about pCloud."
+echo "  Share an audio file to Termux (tap EDIT when it asks): it asks about pCloud."
+echo "  Type  pcloud check   to test the pCloud sign-in."
+echo "  Type  pcloud upload  to pick an audio file that is already on the phone."
