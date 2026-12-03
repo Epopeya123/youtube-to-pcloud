@@ -186,10 +186,11 @@ def _multipart(fields, path, progress=None):
 def _cloud_name(path):
     """The name a file gets in pCloud: its own, except for the characters that cannot be sent in a name.
 
-    A straight double quote or a line break would end the name early on its way to pCloud. They
-    become what yt-dlp itself writes for them in the names it makes: the look-alike quote and a space.
+    A straight double quote, a backslash or a line break would garble the name on its way to pCloud.
+    They become what yt-dlp itself writes for them in the names it makes: look-alikes, and a space.
     """
-    return os.path.basename(path).replace('"', "\uff02").replace("\r", " ").replace("\n", " ")
+    name = os.path.basename(path).replace('"', "\uff02").replace("\\", "\u29f9")
+    return name.replace("\r", " ").replace("\n", " ")
 
 
 # --- Saved settings -------------------------------------------------------------
@@ -601,14 +602,14 @@ class PCloud:
                          progress=progress)
 
     def upload(self, path, progress=None):
-        """Upload path into the upload folder. Returns (fileid, uploaded_now)."""
+        """Upload path into the upload folder. Returns (fileid, uploaded_now, the name it has in pCloud)."""
         name = _cloud_name(path)
         size = os.path.getsize(path)
         folderid = self.call("createfolderifnotexists", {"path": self.folder})["metadata"]["folderid"]
         try:
             existing = self.call("stat", {"path": self.folder.rstrip("/") + "/" + name})["metadata"]
             if existing.get("size") == size:
-                return existing["fileid"], False
+                return existing["fileid"], False, name
         except PCloudError as e:
             if e.result == NETWORK or e.result in LOGIN_EXPIRED:
                 raise
@@ -617,7 +618,8 @@ class PCloud:
             "folderid": folderid, "nopartial": 1, "renameifexists": 1,
             "mtime": int(os.path.getmtime(path)),
         }, upload=path, progress=progress)
-        return result["metadata"][0]["fileid"], True
+        stored = result["metadata"][0]
+        return stored["fileid"], True, stored.get("name") or name
 
     def library(self):
         """Every file in the upload folder and its sub-folders: pCloud's details of each, plus its "path"."""
@@ -797,9 +799,14 @@ def _upload_all(cloud, paths):
     for path in paths:
         name = os.path.basename(path)
         print(f"Uploading {name} ...", flush=True)
-        fileid, uploaded = cloud.upload(path, progress if show_progress else None)
+        fileid, uploaded, stored = cloud.upload(path, progress if show_progress else None)
         start = "\r" if show_progress and uploaded else ""
-        print(f"{start}  done" if uploaded else f"  already in {cloud.folder}, using that copy")
+        if not uploaded:
+            print(f"  already in {cloud.folder}, using that copy")
+        elif stored != _cloud_name(path):  # a file with this name was there: pCloud kept both
+            print(f"{start}  done (in pCloud it is called {stored})")
+        else:
+            print(f"{start}  done")
         fileids.append(fileid)
     return fileids
 
@@ -830,25 +837,32 @@ def _pick_files():
     if not files:
         print(f"No audio files were found on this device. Give the file's path: {COMMAND} upload FILE")
         return []
-    shown, heading = files[:15], "The newest audio files on this device:"
+    shown, hidden, heading = files[:15], len(files) - 15, "The newest audio files on this device:"
     while True:
         print(heading)
         for number, path in enumerate(shown, 1):
             print(f"  {number}) {os.path.basename(path)}   [{os.path.basename(os.path.dirname(path))}]")
+        if hidden > 0:
+            print(f"  ... and {hidden} more. Type a word from the name to find one of them.")
         choice = _ask("Number (several: 1,3), a word to search for, or Enter to cancel: ").strip()
         if not choice:
             return []
-        parts = [p for p in choice.replace(" ", "").split(",") if p]
+        parts = [p for p in re.split(r"[,\s]+", choice) if p]
+        unknown = []
         if parts and all(p.isdigit() for p in parts):
             unknown = [p for p in parts if not 1 <= int(p) <= len(shown)]
             if not unknown:
                 return list(dict.fromkeys(shown[int(p) - 1] for p in parts))
-            print(f"That number is not in the list: {', '.join(unknown)}.")
-            continue
+            if len(parts) > 1:
+                print(f"That number is not in the list: {', '.join(unknown)}.")
+                continue
+            # one number that is not in the list may be a word of a name: a year, "Track 07"
         key = _search_key(choice)
         hits = [path for path in files if key and key in _search_key(os.path.basename(path))]
         if hits:
-            shown, heading = hits[:15], f"Audio files with \"{choice}\" in the name:"
+            shown, hidden, heading = hits[:15], len(hits) - 15, f"Audio files with \"{choice}\" in the name:"
+        elif unknown:
+            print(f"That number is not in the list: {choice}.")
         else:
             print(f"No audio file has \"{choice}\" in its name.")
 
@@ -862,6 +876,21 @@ def _unique(paths):
             seen.add(real)
             unique.append(path)
     return unique
+
+
+def _one_per_name(paths):
+    """Two different files with the same name cannot be told apart in pCloud's folder: take the first only."""
+    taken, kept = {}, []
+    for path in paths:
+        name = _cloud_name(path)
+        if name in taken:
+            print(f"Two of these files are called {name}. Only the one in "
+                  f"{os.path.basename(os.path.dirname(os.path.abspath(taken[name])))} is taken; "
+                  "upload the other one on its own if you want it as well.")
+        else:
+            taken[name] = path
+            kept.append(path)
+    return kept
 
 
 def _check_names(paths):
@@ -904,7 +933,7 @@ def cmd_ask(cloud, paths):
         paths = _pick_files()
         if not paths:
             return
-    paths = _unique(paths)
+    paths = _one_per_name(_unique(paths))
     _check_names(paths)
     for path in paths:
         if not _is_audio(os.path.basename(path)):
@@ -912,33 +941,28 @@ def cmd_ask(cloud, paths):
     # Is it in pCloud already? Looked up first, but only if that needs no sign-in.
     library = _library_without_asking(cloud)
     same, similar, fresh = _sort_out(paths, library or [])
-    fileids = [f["fileid"] for f in same.values()]
-    to_upload = fresh + list(similar)
-    if to_upload:
-        if fresh:
-            question = f"\nUpload {_these(to_upload)} to pCloud {cloud.folder}? [y/N] "
-        else:
-            question = f"\nUpload {_these(to_upload)} again, as a second copy? [y/N] "
-        if not _yes(_ask(question)):
-            fileids += [f["fileid"] for f in similar.values()]
-            if not fileids:
-                print("Not uploaded. The file stays on the phone.")
-                return
-            print("Not uploaded again. Using what is already in pCloud.")
-        else:
+    to_upload = []
+    if fresh:
+        if _yes(_ask(f"\nUpload {_these(fresh)} to pCloud {cloud.folder}? [y/N] ")):
             if library is None:
                 # pCloud could not be asked before without signing in first. The answer was yes,
                 # so sign in now and look for copies before anything is sent a second time.
-                same, similar, to_upload = _sort_out(to_upload, cloud.library())
-                fileids += [f["fileid"] for f in same.values()]
-                if similar:
-                    if _yes(_ask(f"\nUpload {_these(list(similar))} again, as a second copy? [y/N] ")):
-                        to_upload += list(similar)
-                    else:
-                        fileids += [f["fileid"] for f in similar.values()]
-                        print("Not uploaded again. Using what is already in pCloud.")
-            fileids += _upload_all(cloud, to_upload)
-
+                same, similar, fresh = _sort_out(fresh, cloud.library())
+            to_upload = fresh
+        elif not same and not similar:
+            print(f"Not uploaded. The file{' stays' if len(fresh) == 1 else 's stay'} on the phone.")
+            return
+        else:
+            print(f"Not uploaded: {_these(fresh)}.")
+    fileids = [f["fileid"] for f in same.values()]
+    if similar:
+        # The same name with another size is never sent a second time without a yes of its own.
+        if _yes(_ask(f"\nUpload {_these(list(similar))} again, as a second copy? [y/N] ")):
+            to_upload = to_upload + list(similar)
+        else:
+            fileids += [f["fileid"] for f in similar.values()]
+            print("Not uploaded again. Using what is already in pCloud.")
+    fileids += _upload_all(cloud, to_upload)
     _choose_playlists(cloud, list(dict.fromkeys(fileids)))
 
 
@@ -949,7 +973,7 @@ def _choose_playlists(cloud, fileids, question="Add to a playlist?"):
         print(f"  {number}) {playlist['name']}")
     print("  n) New playlist")
     choice = _ask("Number (several: 1,3), n, or Enter for none: ").strip().lower()
-    for part in [p for p in choice.replace(" ", "").split(",") if p]:
+    for part in [p for p in re.split(r"[,\s]+", choice) if p]:
         if part == "n":
             name = _ask("Name of the new playlist: ").strip()
             if name:
@@ -978,7 +1002,7 @@ def _add_to_playlist(cloud, playlist, fileids):
 
 
 def cmd_send(cloud, paths, playlist_names):
-    paths = _unique(paths)
+    paths = _one_per_name(_unique(paths))
     _check_names(paths)
     playlists = cloud.playlists() if playlist_names else []
     by_name = {p["name"].casefold(): p for p in playlists}

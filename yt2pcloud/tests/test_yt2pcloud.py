@@ -823,6 +823,47 @@ class UploadTests(Base):
         self.assertNotIn("uploadfile", self.mock.methods())
         self.assertEqual(self.mock.playlist("Gym")["files"], [existing])
 
+    def test_a_new_file_and_a_second_copy_are_two_questions(self):
+        # picked together: one song is new, the other has the name of a song in pCloud but is another file
+        self.mock.add_file("/My Music/Old.m4a", b"the older download")
+        new, old = self.song("New.m4a"), self.song("Old.m4a")
+        r = self.run_cli("ask", new, old, stdin="y\n\n\n")  # yes to the new one; Enter = no second copy
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Upload New.m4a to pCloud /My Music? [y/N]", r.stdout)
+        self.assertIn("Upload Old.m4a again, as a second copy? [y/N]", r.stdout)
+        self.assertEqual(sorted(self.mock.files_in("/My Music")), ["New.m4a", "Old.m4a"])
+        r = self.run_cli("ask", old, stdin="y\n\n")  # and when the second copy is wanted, it gets pCloud's name
+        self.assertIn("done (in pCloud it is called Old (1).m4a)", r.stdout)
+        self.assertEqual(sorted(self.mock.files_in("/My Music")), ["New.m4a", "Old (1).m4a", "Old.m4a"])
+
+    def test_no_to_the_new_file_is_not_called_not_uploaded_again(self):
+        twin = self.mock.add_file("/My Music/Old.m4a", b"the older download")
+        r = self.run_cli("ask", self.song("New.m4a"), self.song("Old.m4a"), stdin="n\nn\n1\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Not uploaded: New.m4a.", r.stdout)
+        self.assertNotIn("uploadfile", self.mock.methods())
+        self.assertEqual(self.mock.playlist("Chill")["files"], [twin])  # the copy he said to use instead
+
+    def test_two_different_files_with_one_name_are_not_both_sent_in_one_go(self):
+        first = self.song("Song.m4a", b"a" * 1000, folder=os.path.join(self.tmp, "Music"))
+        second = self.song("Song.m4a", b"b" * 2000, folder=os.path.join(self.tmp, "Podcasts"))
+        r = self.run_cli("ask", first, second, stdin="y\n\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Two of these files are called Song.m4a. Only the one in Music is taken", r.stdout)
+        self.assertEqual({n: f["size"] for n, f in self.mock.files_in("/My Music").items()}, {"Song.m4a": 1000})
+
+    def test_send_says_so_when_pcloud_kept_the_file_under_another_name(self):
+        self.mock.add_file("/My Music/Song.m4a", b"the older download")
+        r = self.run_cli("send", self.song())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("done (in pCloud it is called Song (1).m4a)", r.stdout)
+
+    def test_playlist_numbers_can_be_separated_by_a_space(self):
+        r = self.run_cli("ask", self.song(), stdin="y\n1 2\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.mock.playlist("Chill")["files"]), 1)
+        self.assertEqual(len(self.mock.playlist("Gym")["files"]), 1)
+
     def test_bad_playlist_choice_is_skipped(self):
         r = self.run_cli("ask", self.song(), stdin="y\n9,x\n")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -916,6 +957,13 @@ class UploadTests(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Already in pCloud: /My Music/My \uff02Song\uff02 live.m4a", r.stdout)
         self.assertEqual(self.mock.methods().count("uploadfile"), 1)
+        # a backslash would be lost on the way too
+        other = self.song("AC\\DC.m4a")
+        self.run_cli("send", other)
+        r = self.run_cli("send", other)
+        self.assertIn("already in /My Music, using that copy", r.stdout)
+        self.assertIn("AC\u29f9DC.m4a", self.mock.files_in("/My Music"))
+        self.assertEqual(self.mock.methods().count("uploadfile"), 2)
 
     def test_send_with_playlist_name_any_case(self):
         r = self.run_cli("send", self.song(), "-p", "gym")
@@ -1043,6 +1091,28 @@ class PickerTests(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("That number is not in the list: 2.", r.stdout)
         self.assertNotIn("uploadfile", self.mock.methods())
+
+    def test_numbers_can_be_separated_by_a_space(self):
+        r = self.run_cli("ask", stdin="1 2\ny\n\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("these 2 files", r.stdout)
+        self.assertEqual(sorted(self.mock.files_in("/My Music")), ["New tune.m4a", "Old tune.mp3"])
+
+    def test_a_year_can_be_searched_for(self):
+        self.song("Live 2024.m4a", folder=self.music)
+        r = self.run_cli("ask", stdin="2024\n1\ny\n\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('Audio files with "2024" in the name:', r.stdout)
+        self.assertEqual(list(self.mock.files_in("/My Music")), ["Live 2024.m4a"])
+
+    def test_a_long_list_says_that_there_is_more(self):
+        for number in range(1, 18):
+            self.song(f"Take {number:02}.m4a", folder=self.music)
+        r = self.run_cli("ask", stdin="take\n\n")
+        self.assertIn("... and 4 more. Type a word from the name", r.stdout)  # 19 files, 15 shown
+        self.assertIn("... and 2 more. Type a word from the name", r.stdout)  # 17 takes, 15 shown
+        r = self.run_cli("ask", stdin="take 1\n\n")
+        self.assertEqual(r.stdout.count("... and"), 1)  # "take 1" finds ten: nothing is left out of that list
 
     def test_a_search_does_not_need_the_accents(self):
         self.song("Señor García.m4a", folder=self.music)

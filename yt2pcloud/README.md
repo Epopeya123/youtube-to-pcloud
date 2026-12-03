@@ -36,8 +36,8 @@ After the install, type these in Termux, from any folder:
 3. Termux opens and asks the usual questions: upload to pCloud? which playlist?
 
 Termux works on its own copy and removes it afterwards; the original file stays where it was. Or skip the
-sharing and type `pcloud upload`: it lists the newest audio files on the phone, and a word typed instead of a
-number searches their names.
+sharing and type `pcloud upload`: it lists the newest audio files on the phone. Type a number, several
+(`1,3` or `1 3`), or a word from the name to search.
 
 ## New phone (or first install)
 
@@ -123,7 +123,8 @@ Before a download, the script asks YouTube for the video's title (a quick lookup
 with the names of the files in your upload folder and its sub-folders. Only letters and digits count, so
 `Song: Live?` matches the file `Song： Live？.m4a`, in any folder and any audio format. Limits: a song you
 renamed, or one whose video was renamed since, is not recognised; two different songs with exactly the same
-title are taken for one (which is why it asks instead of deciding). If the lookup fails for any reason, the
+title, or with titles that differ only in signs such as `♯` or `+`, are taken for one (which is why it shows
+the name it found and asks instead of deciding). If the lookup fails for any reason, the
 download simply goes ahead. That includes being signed out: the script cannot look into pCloud then, so it
 downloads, and after you say yes to the upload it signs you in, looks, and asks before sending a second copy.
 
