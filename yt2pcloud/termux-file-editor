@@ -10,17 +10,42 @@ SETTINGS="$HOME/.config/yt2pcloud/settings.sh"
 [ -f "$SETTINGS" ] && . "$SETTINGS"
 
 file="$1"
-if [ -f "$file" ]; then
-    echo "Received: $(basename "$file")"
-    python3 "$YT2PCLOUD_HOME/pcloud.py" ask "$file"
-    # What Termux saved is a copy made for this upload; the original is still where it was.
+
+# What Termux saved is a copy made for this; the original is still where it was.
+remove_copy() {
     case "$file" in
         "$HOME/downloads/"*) rm -f -- "$file" ;;
     esac
-else
-    echo "No file was received."
-fi
+}
 
-echo
-printf 'Done. Press Enter to close.'
-read -r _ || true
+finish() {
+    echo
+    printf 'Done. Press Enter to close.'
+    read -r _ || true
+    exit 0
+}
+
+if [ ! -f "$file" ]; then
+    echo "No file was received."
+    finish
+fi
+echo "Received: $(basename "$file")"
+
+# Some apps share a link as a sentence ("Watch this https://youtu.be/..."). Termux only
+# treats bare links as links, so that sentence arrives here as a small text file.
+case "$file" in
+    *.[Tt][Xx][Tt])
+        link="$(grep -Eo 'https?://[^[:space:]<>"]+' "$file" | head -n 1 | sed -E "s/[]).,;!?']+\$//")"
+        remove_copy
+        if [ -n "$link" ]; then
+            echo "That is a link, not a sound file. Downloading it instead."
+            exec bash "$YT2PCLOUD_HOME/termux-url-opener" "$link"
+        fi
+        echo "That is text, not a sound file. Nothing to upload."
+        finish
+        ;;
+esac
+
+python3 "$YT2PCLOUD_HOME/pcloud.py" ask "$file"
+remove_copy
+finish

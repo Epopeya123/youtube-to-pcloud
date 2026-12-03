@@ -11,6 +11,12 @@ real servers answered to a made-up account on 3 December 2026:
 - parameters may come in the address or in a posted form;
 - an unknown method is an HTTP 404, not a JSON error.
 
+The two-factor answers (2012 wrong code, 1022 no code, 2064 too late, 2255 no more
+codes) and the email-code step (2360, user/sendemailtfamail, user/checkemailtfacode,
+then "login" again with emailtfacode) follow the code of pCloud's website as read on
+3 December 2026. Nobody has watched the real server give those answers yet, and the
+wording of their messages is a guess.
+
 Keep it matching the real server.
 """
 
@@ -40,9 +46,13 @@ class MockPCloud:
         self.digest_login = True  # False: "login" refuses the digest form even with the right password
         self.digest_login_error = 2000  # what it answers then
         self.login_error = None  # e.g. 4000: every sign-in is refused with this
+        self.has_devices = False  # True: a pCloud app is signed in somewhere, so codes can go there too
+        self.sms_error = None  # e.g. 2255: the SMS with the code cannot be sent
+        self.tfa_timeouts = 0  # this many code checks answer 2064, "you took too long"
+        self.email_code = None  # e.g. "424242": sign-ins also need this code, which pCloud sends by email
         self.trusted_devices = set()
         self.digests = set()
-        self.tokens = set()
+        self.tokens = {}  # token -> what listtokens tells about it
         self.calls = []
         self.folders = {"/": 0}
         self.next_id = 100
@@ -84,8 +94,11 @@ class MockPCloud:
         folderid = self.folders.get(path)
         return {f["name"]: f for f in self.files.values() if f["folderid"] == folderid}
 
-    def add_file(self, path, data=b"x", created=None):
-        """Put a file straight into the fake cloud, creating its folders. Returns its id."""
+    def add_file(self, path, data=b"x", created=None, thumb=False, tags=None):
+        """Put a file straight into the fake cloud, creating its folders. Returns its id.
+
+        thumb: pCloud can make a small picture of it. tags: what pCloud read from inside it (title, artist).
+        """
         folder, _, name = path.rpartition("/")
         folder = folder or "/"
         parts = [p for p in folder.split("/") if p]
@@ -93,7 +106,8 @@ class MockPCloud:
             self.folders.setdefault("/" + "/".join(parts[:depth]), self._new_id())
         fileid = self._new_id()
         self.files[fileid] = {"id": fileid, "name": name, "size": len(data), "folderid": self.folders[folder],
-                              "data": data, "created": created or int(time.time())}
+                              "data": data, "created": created or int(time.time()), "thumb": thumb,
+                              "tags": tags or {}}
         return fileid
 
     def playlist(self, name):
@@ -152,9 +166,13 @@ class MockPCloud:
         self.next_id += 1
         return self.next_id
 
-    def _issue_token(self):
-        token = secrets.token_hex(16)
-        self.tokens.add(token)
+    def _issue_token(self, p):
+        token, now = secrets.token_hex(16), int(time.time())
+        self.tokens[token] = {
+            "tokenid": self._new_id(), "device": p.get("device", "Python-urllib"), "created": now,
+            "expires": now + int(p.get("authexpire", 31536000)),  # pCloud's own defaults: a year,
+            "expires_inactive": now + int(p.get("authinactiveexpire", 2678400)),  # or 31 days unused
+        }
         return {"result": 0, "auth": token, "email": EMAIL}
 
     def _password_login(self, region, method, p):
@@ -178,14 +196,16 @@ class MockPCloud:
             right = p.get("digest") in self.digests and p.get("passworddigest") == expected
         if p["username"].lower() != EMAIL or not right:
             return {"result": 2000, "error": "Log in failed."}
+        if self.email_code and p.get("emailtfacode") != self.email_code:
+            return {"result": 2360, "error": "Verification code required.", "email": EMAIL}
         if self.tfa_type and p.get("deviceid") not in self.trusted_devices:
             # Only "login", the method of pCloud's own client, sends the token that
             # tfa_login needs; a general method leaves it out.
             answer = {"result": 2297, "error": "Two factor authentication required."}
             if method == "login" and self.send_tfa_token:
-                answer.update({"token": "tfa-token", "tfatype": self.tfa_type, "hasdevices": False})
+                answer.update({"token": "tfa-token", "tfatype": self.tfa_type, "hasdevices": self.has_devices})
             return answer
-        return self._issue_token()
+        return self._issue_token(p)
 
     def _listing(self, path, recursive, stamp):
         folderid = self.folders[path]
@@ -202,7 +222,8 @@ class MockPCloud:
                 contents.append({
                     "isfolder": False, "name": f["name"], "fileid": f["id"], "size": f["size"],
                     "parentfolderid": folderid, "category": 3 if f["name"].lower().endswith(AUDIO) else 0,
-                    "created": stamp(created), "modified": stamp(created), "thumb": False,
+                    "created": stamp(created), "modified": stamp(created), "thumb": bool(f.get("thumb")),
+                    **(f.get("tags") or {}),
                 })
         return {"isfolder": True, "name": path.rsplit("/", 1)[-1] or "/", "folderid": folderid,
                 "contents": contents}
@@ -221,16 +242,36 @@ class MockPCloud:
             return self._password_login(region, method, p)
 
         if method == "tfa_sendcodeviasms":
-            return {"result": 0}
+            if self.sms_error:
+                return {"result": self.sms_error, "error": "You've reached your limit for receiving security codes."}
+            return {"result": 0, "phonedata": {"countrycode": "34", "msisdn": "*******12"}}
+        if method == "tfa_sendcodeviasysnotification":
+            if not self.has_devices:
+                return {"result": 2301, "error": "You don't have any devices with logged pCloud account."}
+            return {"result": 0, "devices": [{"name": "Samsung"}]}
         if method == "tfa_login":
-            if p.get("token") == "tfa-token" and p.get("code") == TFA_CODE:
-                if p.get("trustdevice") == "1" and p.get("deviceid"):
-                    self.trusted_devices.add(p["deviceid"])
-                return self._issue_token()
-            return {"result": 2064, "error": "Invalid code."}
+            if p.get("token") != "tfa-token":
+                return {"result": 2000, "error": "Log in failed."}
+            if not p.get("code"):
+                return {"result": 1022, "error": "Please provide 'code'."}
+            if self.tfa_timeouts:
+                self.tfa_timeouts -= 1
+                return {"result": 2064, "error": "Your session timed out. Please, login again."}
+            if p["code"] != TFA_CODE:
+                return {"result": 2012, "error": "Incorrect security code."}
+            if p.get("trustdevice") == "1" and p.get("deviceid"):
+                self.trusted_devices.add(p["deviceid"])
+            return self._issue_token(p)
 
-        known = ("userinfo", "logout", "createfolderifnotexists", "stat", "uploadfile", "listfolder",
-                 "collection_list", "collection_linkfiles", "collection_create")
+        if method == "user/sendemailtfamail":
+            return {"result": 0}
+        if method == "user/checkemailtfacode":
+            if self.email_code and p.get("code") == self.email_code and p.get("email", "").lower() == EMAIL:
+                return {"result": 0}
+            return {"result": 2012, "error": "Incorrect security code."}
+
+        known = ("userinfo", "logout", "listtokens", "createfolderifnotexists", "stat", "uploadfile", "listfolder",
+                 "getthumblink", "collection_list", "collection_linkfiles", "collection_create")
         if method not in known:
             return None
 
@@ -246,8 +287,21 @@ class MockPCloud:
         if method == "userinfo":
             return {"result": 0, "email": EMAIL}
         if method == "logout":
-            self.tokens.discard(p["auth"])
+            self.tokens.pop(p["auth"], None)
             return {"result": 0, "auth_deleted": True}
+        if method == "listtokens":
+            if p.get("timeformat") == "timestamp":
+                return {"result": 0, "tokens": list(self.tokens.values())}
+            return {"result": 0, "tokens": [
+                {k: time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(v)) if k not in ("tokenid", "device")
+                 else v for k, v in token.items()} for token in self.tokens.values()]}
+        if method == "getthumblink":
+            match = self.files.get(int(p.get("fileid", 0)))
+            if not match:
+                return {"result": 2009, "error": "File not found."}
+            if not match.get("thumb"):
+                return {"result": 1014, "error": "Thumb can not be created from this file type."}
+            return {"result": 0, "path": f"/thumbs/{match['id']}.jpg", "hosts": ["c1.example.invalid"]}
         if method == "createfolderifnotexists":
             path = "/" + p["path"].strip("/")
             if path not in self.folders:

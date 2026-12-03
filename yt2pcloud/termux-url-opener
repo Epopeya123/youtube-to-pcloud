@@ -25,9 +25,13 @@ mkdir -p "$DOWNLOAD_DIR"
 saved="$(mktemp)"
 
 # bestaudio[ext=m4a] is YouTube's own AAC audio: saved as-is, no re-encoding.
+# The cover is stored as a JPEG. YouTube hands out WebP pictures, which yt-dlp would
+# otherwise store as a PNG of about 1.6 MB per song; the JPEG is about a tenth of that
+# and is the picture format music apps read most reliably.
 yt-dlp --js-runtimes node --no-playlist \
     -f "bestaudio[ext=m4a]/bestaudio/best" -x --audio-format m4a \
-    --embed-thumbnail --add-metadata \
+    --embed-thumbnail --convert-thumbnails jpg --ppa "ThumbnailsConvertor+ffmpeg_o:-q:v 3" \
+    --add-metadata \
     -o "$DOWNLOAD_DIR/%(title)s.%(ext)s" \
     --print-to-file after_move:filepath "$saved" \
     "$1"

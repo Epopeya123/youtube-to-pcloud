@@ -6,6 +6,7 @@
     python3 pcloud.py send FILE... [-p NAME]   upload without questions, optionally into playlist NAME
     python3 pcloud.py find WORDS               is a song with these words in its name already in pCloud?
     python3 pcloud.py seen URL                 before downloading a YouTube link: is that song already in pCloud?
+    python3 pcloud.py covers                   which songs does pCloud have a small picture for?
     python3 pcloud.py playlists                list your playlists
     python3 pcloud.py folder [PATH]            show or change the upload folder (default: /My Music)
     python3 pcloud.py login                    sign in (saves a login token, never your password)
@@ -60,9 +61,15 @@ LOGIN_FAILED = 2000
 LOGIN_EXPIRED = {1000, 2000, 2094, 2095}  # "log in required/failed", "invalid token"
 NO_SUCH_FOLDER = {2002, 2005}
 TWO_FACTOR_NEEDED = 2297
+TWO_FACTOR_TIMED_OUT = 2064  # the code came too late: the sign-in has to start again
+TOO_MANY_CODES = 2255  # pCloud will not send any more codes for a while
+EMAIL_NOT_CONFIRMED = 2306
+EMAIL_CODE_NEEDED = 2360
 WRONG_REGION = 2321
 TOO_MANY_TRIES = 4000
 NETWORK = -1
+# A refusal of a two-factor code that typing another code cannot cure.
+CODE_STEP_OVER = {NETWORK, LOGIN_REQUIRED, LOGIN_FAILED, TWO_FACTOR_TIMED_OUT, TOO_MANY_CODES, TOO_MANY_TRIES}
 
 ALREADY_THERE = 3  # exit code of "seen": the song is in pCloud and should not be downloaded again
 
@@ -76,7 +83,9 @@ class PCloudError(Exception):
         super().__init__(message)
         self.result = result
         self.response = response or {}
-        self.password_accepted = False  # True when the password was right and a later step failed
+        # True when a sign-in got past the password and a later step (a code) failed:
+        # another server, or the password sent another way, would not do any better.
+        self.final = False
 
 
 class NoAnswer(PCloudError):
@@ -211,7 +220,10 @@ def _read_password(visible):
     if not sys.stdin.isatty():  # piped in by a script or a test: there is no screen to hide it from
         return _ask("pCloud password: ")
     try:
-        return getpass.getpass("pCloud password (not shown): ")
+        try:  # Python 3.14 and later: a star per letter, so you can see that every key press arrives
+            return getpass.getpass("pCloud password (each letter shows as *): ", echo_char="*")
+        except TypeError:  # an older Python, which cannot show stars
+            return getpass.getpass("pCloud password (not shown): ")
     except EOFError:
         raise NoAnswer(LOGIN_FAILED, "No password could be read.")
 
@@ -227,23 +239,36 @@ def _two_factor(host, deviceid, response):
     if not token:
         raise PCloudError(TWO_FACTOR_NEEDED, "pCloud asked for a two-factor code but sent no login token "
                                              f"(its answer had: {', '.join(sorted(response))}).")
-    if response.get("tfatype") == 1:
-        try:
-            _call(host, "tfa_sendcodeviasms", {"token": token}, post=True)
-            print("pCloud sent you a login code by SMS.")
-        except PCloudError as e:
-            print(f"pCloud could not send the SMS ({e}).")
-        prompt = "SMS code: "
-    else:
-        prompt = "Code from your authenticator app: "
+    prompt = "Code from your authenticator app: "
+    if response.get("tfatype") == 1:  # 1: the code is sent to your phone; 2: an authenticator app makes it
+        prompt = "Login code: "
+        senders = [("tfa_sendcodeviasms", "pCloud sent you a login code by SMS.")]
+        if response.get("hasdevices"):  # a phone or computer where the pCloud app is signed in
+            senders.append(("tfa_sendcodeviasysnotification",
+                            "pCloud sent the login code as a notification from the pCloud app instead."))
+        for method, sent in senders:
+            try:
+                _call(host, method, {"token": token}, post=True)
+                print(sent)
+                break
+            except PCloudError as e:
+                if e.result == NETWORK:
+                    raise
+                print(f"pCloud could not send the login code ({e}).")
     refusal = None
     for tries_left in reversed(range(SIGN_IN_TRIES)):
         try:
-            code = _ask(prompt).strip().replace(" ", "")
+            code = _typed_code(prompt)
         except NoAnswer:
             if refusal:
                 raise refusal  # nothing more to read: report what pCloud said about the last code
             raise
+        if not code:  # Enter alone: nothing to send
+            refusal = refusal or PCloudError(TWO_FACTOR_NEEDED, "No two-factor code was typed.")
+            if not tries_left:
+                raise refusal
+            print("Type the code, then press Enter.")
+            continue
         try:
             return _call(host, "tfa_login", {
                 "token": token, "code": code, "trustdevice": 1, "getauth": 1,
@@ -251,59 +276,111 @@ def _two_factor(host, deviceid, response):
                 "device": DEVICE, "deviceid": deviceid, "os": OS_ID,
             }, post=True)
         except PCloudError as e:
-            if e.result == NETWORK or not tries_left:
+            if e.result in CODE_STEP_OVER or not tries_left:
                 raise
             refusal = e
             print(f"pCloud did not accept that code ({e}). Type the newest code.")
     raise refusal
 
 
+def _typed_code(prompt):
+    """A code as typed, without the spaces that apps and messages show it with."""
+    return "".join(_ask(prompt).split())
+
+
+def _email_code(host, email):
+    """pCloud's extra check of a sign-in it does not recognise: a code sent by email.
+
+    Returns the code once pCloud has confirmed it. Written from what pCloud's website
+    does; pCloud has not yet asked this account for it (see CLAUDE.md).
+    """
+    try:
+        _call(host, "user/sendemailtfamail", {"email": email, "os": OS_ID, "language": "en"}, post=True)
+        print(f"pCloud wants to check that it is you: it sent a code by email to {email}.")
+    except PCloudError as e:
+        if e.result == NETWORK:
+            raise
+        print(f"pCloud wants a code that it sends by email ({e}). Look for a new email from pCloud.")
+    for tries_left in reversed(range(SIGN_IN_TRIES)):
+        code = _typed_code("Code from the email: ")
+        try:
+            _call(host, "user/checkemailtfacode", {"email": email, "code": code}, post=True)
+            return code
+        except PCloudError as e:
+            if e.result in (NETWORK, TOO_MANY_TRIES) or not tries_left:
+                raise
+            print(f"pCloud did not accept that code ({e}). Use the code from the newest email.")
+
+
 def _sign_in(host, email, password, deviceid, plain):
-    """One sign-in request to one server. Returns pCloud's answer, which holds the token."""
+    """Sign in to one server, with the codes pCloud asks for on the way. Returns its answer, which holds the token."""
     # "login" is the method pCloud's own apps sign in with. It still takes the digest
     # form; general methods such as userinfo stopped accepting it (see CLAUDE.md).
-    params = {"getauth": 1, "username": email, "authexpire": TOKEN_LIFETIME,
-              "authinactiveexpire": TOKEN_IDLE_LIFETIME, "device": DEVICE, "deviceid": deviceid, "os": OS_ID}
-    if plain:
-        params["password"] = password
-    else:
-        digest = _call(host, "getdigest")["digest"]
-        params.update({"digest": digest, "passworddigest": _password_digest(email, password, digest)})
-    try:
-        answer = _call(host, "login", params, post=True, label="login (password)" if plain else "login (digest)")
-    except PCloudError as e:
-        if e.result != TWO_FACTOR_NEEDED:
-            raise
+    email_code, may_restart = None, True
+    while True:
+        params = {"getauth": 1, "username": email, "authexpire": TOKEN_LIFETIME,
+                  "authinactiveexpire": TOKEN_IDLE_LIFETIME, "device": DEVICE, "deviceid": deviceid, "os": OS_ID,
+                  "emailtfacode": email_code}
+        if plain:
+            params["password"] = password
+        else:
+            digest = _call(host, "getdigest")["digest"]
+            params.update({"digest": digest, "passworddigest": _password_digest(email, password, digest)})
         try:
-            answer = _two_factor(host, deviceid, e.response)
-        except PCloudError as later:
-            later.password_accepted = True
-            raise
+            answer = _call(host, "login", params, post=True, label="login (password)" if plain else "login (digest)")
+            break
+        except PCloudError as e:
+            if e.result == EMAIL_CODE_NEEDED:
+                if email_code:  # pCloud confirmed the code and still asks for one: nothing more to try
+                    e.final = True
+                    raise
+                try:
+                    email_code = _email_code(host, email)
+                except PCloudError as later:
+                    later.final = True
+                    raise
+                continue  # sign in again, now with the code
+            if e.result != TWO_FACTOR_NEEDED:
+                raise
+            try:
+                answer = _two_factor(host, deviceid, e.response)
+                break
+            except PCloudError as later:
+                if later.result == TWO_FACTOR_TIMED_OUT and may_restart:
+                    may_restart = False
+                    print("pCloud stopped waiting for the code. Starting that step again.")
+                    continue
+                later.final = True
+                raise
     if not answer.get("auth"):
         error = PCloudError(LOGIN_FAILED, "pCloud accepted the sign-in but sent no login token "
                                           f"(its answer had: {', '.join(sorted(answer))}).")
-        error.password_accepted = True
+        error.final = True
         raise error
     return answer
 
 
 def _sign_in_somewhere(email, password, deviceid, hosts, plain):
-    """Try one password on the servers in turn. Returns (host, answer) or raises pCloud's refusal."""
-    hosts, tried, refusal = list(hosts), set(), None
-    while hosts:
-        host = hosts.pop(0)
+    """Try one password on the servers in turn. Returns (host, answer) or raises pCloud's refusal.
+
+    Once pCloud names the account's server, hosts is cut down to it: later tries leave the other one alone.
+    """
+    queue, tried, refusal = list(hosts), set(), None
+    while queue:
+        host = queue.pop(0)
         if host in tried:
             continue
         tried.add(host)
         try:
             return host, _sign_in(host, email, password, deviceid, plain)
         except PCloudError as e:
-            if e.password_accepted:
+            if e.final:
                 raise
             if e.result == WRONG_REGION:
                 right_host = (e.response.get("location") or {}).get("api")
                 if right_host:
-                    hosts.insert(0, right_host)
+                    queue.insert(0, right_host)
+                    hosts[:] = [right_host]
             elif e.result != LOGIN_FAILED:
                 raise
             # 2000 is a wrong password, or an account that lives in the other region: try the next host.
@@ -313,35 +390,43 @@ def _sign_in_somewhere(email, password, deviceid, hosts, plain):
     raise refusal or PCloudError(NETWORK, "No pCloud server answered.")
 
 
-def _try_password(email, password, deviceid, hosts, plain_first, both_ways):
-    """Try one typed password. Returns (host, answer, the way that worked)."""
-    ways = ["password", "digest"] if plain_first else ["digest", "password"]
+def _try_password(email, password, deviceid, hosts, ways):
+    """Try one typed password, one way after the other. Returns (host, answer, the way that worked).
+
+    "digest" proves the password without sending it, as pCloud's desktop app does. "password"
+    sends it, encrypted, as pCloud's website does. Which of the two pCloud takes has changed
+    before, so a "no" to the digest is checked once the website's way before it is believed.
+    """
     refusals = []
     for way in ways:
         plain = way == "password"
-        if plain and not all(_plain_password_allowed(h) for h in hosts):
-            continue
-        if refusals and refusals[-1].result == LOGIN_FAILED and not both_ways:
-            break  # a plain "no": the other way would only be a second wrong try
         for candidate in dict.fromkeys((password, password.strip())):  # as typed, then without stray spaces
             try:
                 host, answer = _sign_in_somewhere(email, candidate, deviceid, hosts, plain)
                 return host, answer, way
             except PCloudError as e:
-                if e.password_accepted or e.result in (NETWORK, TOO_MANY_TRIES):
+                if e.final or e.result in (NETWORK, TOO_MANY_TRIES):
                     raise
                 refusals.append(e)
                 if e.result != LOGIN_FAILED:
-                    break  # not a "wrong password" answer, so spaces are not the problem
+                    break  # not a "wrong password" answer, so stray spaces are not the problem
+        if plain and refusals[-1].result == LOGIN_FAILED:
+            break  # the website's own way said no: that is the answer, and more tries only risk a lock-out
     raise next((e for e in refusals if e.result == LOGIN_FAILED), refusals[-1])
+
+
+_signing_in = False  # True once this run has asked for the password: a failure then shows what was tried
 
 
 def login():
     """Sign in, save the login token, and return (host, token)."""
+    global _signing_in
+    _signing_in = True
     config = load_config()
     deviceid = config.get("deviceid") or uuid.uuid4().hex  # the same id lets "trust this device" stick
     email = config.get("email") or ""
     visible, refused, refusal = False, False, None
+    servers = {}  # email -> the servers still worth asking for that account
     for attempt in range(SIGN_IN_TRIES):
         try:
             hint = f" (Enter for {email})" if email else ""
@@ -357,21 +442,27 @@ def login():
             continue
         # An account that signed in here before lives on the saved server: do not knock on the other one.
         same_account = email.lower() == (config.get("email") or "").lower() and config.get("host")
-        hosts = [config["host"]] if same_account else list(HOSTS)
+        hosts = servers.setdefault(email.lower(), [config["host"]] if same_account else list(HOSTS))
+        # The way that worked for this account last time goes first; after a refusal, the website's way.
+        ways = ["digest", "password"]
+        if refused or (same_account and config.get("signin") == "password"):
+            ways.reverse()
+        if not all(_plain_password_allowed(h) for h in hosts):
+            ways = ["digest"]
         try:
-            host, answer, way = _try_password(
-                email, password, deviceid, hosts,
-                plain_first=bool(same_account) and config.get("signin") == "password",
-                both_ways=refused)
+            host, answer, way = _try_password(email, password, deviceid, hosts, ways)
         except PCloudError as e:
-            if e.result != LOGIN_FAILED or e.password_accepted:
+            if e.result != LOGIN_FAILED or e.final:
                 raise
             refused = True
-            refusal = PCloudError(LOGIN_FAILED, "pCloud did not accept that email and password.")
+            refusal = PCloudError(LOGIN_FAILED, "pCloud did not accept that email and password. If the same "
+                                                "password works at my.pcloud.com, copy the lines below to Claude.")
             if attempt == SIGN_IN_TRIES - 1:
                 break
+            spaces = ", and it starts or ends with a space" if password != password.strip() else ""
             print(f"pCloud did not accept the password for {email} "
-                  f"(what was typed is {len(password)} characters long).")
+                  f"(what was typed is {len(password)} characters long{spaces}).")
+            print("A phone keyboard can change what you type: a capital first letter, a corrected word.")
             try:
                 visible = _ask("Try again and see the password while you type it? [Y/n] ").strip().lower() \
                     not in ("n", "no")
@@ -379,7 +470,11 @@ def login():
                 raise refusal
             continue
         config = load_config()
-        config.update({"host": host, "auth": answer["auth"], "email": email, "deviceid": deviceid, "signin": way})
+        config.update({"host": host, "auth": answer["auth"], "email": email, "deviceid": deviceid})
+        if way == "digest" or ways[0] == "digest":
+            # What to try first next time. The website's way only once the digest was refused for
+            # a password that then worked; when it simply went first, the digest was never asked.
+            config["signin"] = way
         save_config(config)
         return host, answer["auth"]
     raise refusal
@@ -493,15 +588,23 @@ def _matches(library, key):
     return [f for f in library if key and _song_key(f.get("name", "")) == key]
 
 
+def _day(timestamp):
+    """A pCloud time as a date: 3 Dec 2026. Raises for anything that is not a time."""
+    t = time.localtime(int(timestamp))
+    return f"{t.tm_mday} {MONTHS[t.tm_mon - 1]} {t.tm_year}"
+
+
+NOT_A_TIME = (KeyError, TypeError, ValueError, OverflowError, OSError)
+
+
 def _describe(item):
     """A pCloud file in one line: where it is, how big, when it was uploaded."""
     details = []
     if isinstance(item.get("size"), int):
         details.append(f"{item['size'] / 1e6:.1f} MB")
     try:
-        t = time.localtime(int(item["created"]))
-        details.append(f"uploaded {t.tm_mday} {MONTHS[t.tm_mon - 1]} {t.tm_year}")
-    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        details.append(f"uploaded {_day(item['created'])}")
+    except NOT_A_TIME:
         pass
     where = item.get("path") or item.get("name") or "?"
     return where + (f" ({', '.join(details)})" if details else "")
@@ -635,6 +738,8 @@ def cmd_ask(cloud, paths):
     same, similar, fresh = {}, {}, []  # path -> the pCloud file it matches
     for path in paths:
         name, size = os.path.basename(path), os.path.getsize(path)
+        if not _is_audio(name):
+            print(f"{name} does not look like an audio file.")
         twins = _matches(library, _song_key(name))
         exact = next((f for f in twins if f.get("name") == name and f.get("size") == size), None)
         if exact:
@@ -766,9 +871,65 @@ def cmd_check(cloud):
         cloud.host, cloud.auth = login()
         info = _call(cloud.host, "userinfo", {"auth": cloud.auth})
     print(f"Signed in to pCloud as {info.get('email')} (server {cloud.host}).")
+    lifetime = _login_lifetime(cloud)
+    if lifetime:
+        print(lifetime)
     songs = [f for f in cloud.library() if _is_audio(f.get("name", ""))]
-    print(f"Upload folder {cloud.folder}: {len(songs)} songs. Playlists: {len(cloud.playlists())}.")
+    pictures = sum(1 for f in songs if f.get("thumb"))
+    print(f"Upload folder {cloud.folder}: {len(songs)} songs (pCloud has a small picture for {pictures} of them). "
+          f"Playlists: {len(cloud.playlists())}.")
     print("All good.")
+
+
+def _login_lifetime(cloud):
+    """One line on how long the saved login will last, or None when pCloud does not tell."""
+    try:
+        tokens = _call(cloud.host, "listtokens", {"auth": cloud.auth, "timeformat": "timestamp"},
+                       timeout=20).get("tokens") or []
+        mine = [t for t in tokens if t.get("current")] or \
+               [t for t in tokens if DEVICE in str(t.get("device", "")).lower()]
+        newest = max(mine, key=lambda t: int(t.get("created") or 0))
+        return (f"This login lasts until {_day(newest['expires'])}. Unused, it would end on "
+                f"{_day(newest['expires_inactive'])}; every use moves that date on.")
+    except (PCloudError, AttributeError, *NOT_A_TIME):
+        return None  # only a courtesy line: never in the way of the check
+
+
+def cmd_covers(cloud):
+    """Which songs does pCloud have a small picture (a thumbnail) for? Only reads, changes nothing."""
+    songs = sorted((f for f in cloud.library() if _is_audio(f.get("name", ""))),
+                   key=lambda f: f.get("created") if isinstance(f.get("created"), int) else 0, reverse=True)
+    if not songs:
+        print(f"No songs in pCloud {cloud.folder} yet.")
+        return
+    with_picture = [f for f in songs if f.get("thumb")]
+    print(f"Songs in pCloud {cloud.folder}: {len(songs)}. pCloud has a small picture for {len(with_picture)}.")
+    kinds = {}
+    for f in songs:
+        kind = os.path.splitext(f.get("name", ""))[1].lower().lstrip(".") or "?"
+        kinds.setdefault(kind, []).append(bool(f.get("thumb")))
+    for kind, flags in sorted(kinds.items()):
+        print(f"  {kind}: {sum(flags)} of {len(flags)}")
+    tagged = sum(1 for f in songs if f.get("title") or f.get("artist") or f.get("album"))
+    print(f"pCloud read a title or artist from inside the file for {tagged} of them.")
+    print("The newest songs:")
+    for f in songs[:10]:
+        print(f"  {'picture   ' if f.get('thumb') else 'no picture'}  {_describe(f)}")
+    # The flag is pCloud's promise; ask it to really make one picture of each kind.
+    samples = [("a song marked as having a picture", next(iter(with_picture), None)),
+               ("a song marked as having none", next((f for f in songs if not f.get("thumb")), None))]
+    for what, song in samples:
+        if song is None:
+            continue
+        try:
+            _call(cloud.host, "getthumblink", {"auth": cloud.auth, "fileid": song["fileid"], "size": "128x128"},
+                  timeout=30)
+            outcome = "pCloud made the picture"
+        except PCloudError as e:
+            if e.result == NETWORK:
+                raise
+            outcome = f"pCloud could not make one (code {e.result}: {e})"
+        print(f"Asked pCloud for the picture of {what}: {outcome}.")
 
 
 def main(argv=None):
@@ -784,6 +945,7 @@ def main(argv=None):
     sub.add_parser("logout", help="forget the saved login")
     sub.add_parser("whoami", help="show the saved login")
     sub.add_parser("playlists", help="list your playlists")
+    sub.add_parser("covers", help="which songs does pCloud have a small picture for?")
     folder = sub.add_parser("folder", help="show or change the upload folder")
     folder.add_argument("path", nargs="?")
     ask = sub.add_parser("ask", aliases=["upload"], help="ask before uploading, then pick playlists")
@@ -831,6 +993,8 @@ def main(argv=None):
         elif args.command == "playlists":
             for playlist in cloud.playlists():
                 print(f"{playlist['name']}  ({playlist.get('items', 0)} songs)")
+        elif args.command == "covers":
+            cmd_covers(cloud)
         elif args.command == "folder":
             if args.path:
                 path = "/" + args.path.strip("/")
@@ -855,7 +1019,10 @@ def main(argv=None):
         if e.result == TOO_MANY_TRIES:
             print("pCloud is refusing sign-ins from this connection for now, after too many tries. Wait an hour, "
                   "or switch between Wi-Fi and mobile data, then try again.", file=sys.stderr)
-        if args.command in ("check", "login") and TRACE:
+        elif e.result == EMAIL_NOT_CONFIRMED:
+            print("pCloud wants the email address of this account confirmed first. Sign in at my.pcloud.com "
+                  "in the browser, do what it asks there, then try again.", file=sys.stderr)
+        if (args.command in ("check", "login") or _signing_in) and TRACE:
             print("\nWhat was tried (no password in it, safe to copy to Claude):", file=sys.stderr)
             print(f"  yt2pcloud {VERSION}, Python {sys.version.split()[0]}, {sys.platform}", file=sys.stderr)
             for line in TRACE:

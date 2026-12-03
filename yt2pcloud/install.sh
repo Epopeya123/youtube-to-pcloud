@@ -64,7 +64,8 @@ fi
 
 echo
 echo "All set."
-echo "  Share a YouTube link to Termux: it downloads, then asks about pCloud."
-echo "  Share an audio file to Termux (tap EDIT when it asks): it asks about pCloud."
+echo "  Share a YouTube link to Termux: it looks in pCloud, downloads, then asks about uploading."
+echo "  Share an audio file to Termux and tap Edit in the box that appears: it asks about uploading."
 echo "  Type  pcloud check   to test the pCloud sign-in."
 echo "  Type  pcloud upload  to pick an audio file that is already on the phone."
+echo "  Type  pcloud         to see everything else it can do."

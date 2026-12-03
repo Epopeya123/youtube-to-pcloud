@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -152,8 +153,10 @@ class LoginTests(Base):
         self.assertEqual(r.returncode, 1)
         self.assertIn("did not accept that email and password", r.stderr)
         self.assertFalse(os.path.exists(self.config))
-        # one wrong password is one try per server, and the password itself is never sent on a first try
-        self.assertEqual(self.mock.sign_ins(), [("login", "digest")] * 2)
+        # A "no" to the digest is checked once the way pCloud's website signs in, and only on the
+        # server that pCloud named as this account's. More tries than that would risk a lock-out.
+        self.assertEqual(self.mock.sign_ins(), [("login", "digest")] * 2 + [("login", "password")])
+        self.assertEqual([region for region, m, _ in self.mock.calls if m == "login"], ["eu", "us", "eu"])
 
     def test_a_failed_sign_in_says_what_was_tried_without_secrets(self):
         r = self.run_cli("login", stdin=f"{EMAIL}\nnope-secret\n")
@@ -175,6 +178,23 @@ class LoginTests(Base):
         self.assertEqual(r.returncode, 1)
         self.assertIn("did not accept that email and password", r.stderr)
         self.assertEqual(r.stdout.count("pCloud email"), 3)
+        # after the first "no", each further password costs a single try
+        self.assertEqual([way for _, way in self.mock.sign_ins()],
+                         ["digest", "digest", "password", "password", "password"])
+
+    def test_a_typing_slip_does_not_change_the_way_of_signing_in(self):
+        r = self.run_cli("login", stdin=f"{EMAIL}\nnope\n\n\n{PASSWORD}\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.run_cli("logout")
+        mark = len(self.mock.calls)
+        r = self.run_cli("login", stdin=f"\n{PASSWORD}\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sent = json.dumps([p for _, _, p in self.calls_since(mark)])
+        self.assertNotIn(PASSWORD, sent)  # the digest way still works, so it is still the first choice
+
+    def test_a_space_typed_by_the_keyboard_is_mentioned(self):
+        r = self.run_cli("login", stdin=f"{EMAIL}\nnope \n")
+        self.assertIn("starts or ends with a space", r.stdout)
 
     def test_a_stray_space_after_the_password_is_forgiven(self):
         r = self.run_cli("login", stdin=f"{EMAIL}\n{PASSWORD} \n")
@@ -226,12 +246,10 @@ class DigestRefusedTests(Base):
         super().setUp()
         self.mock.digest_login = False
 
-    def test_the_second_try_also_sends_the_password_itself(self):
-        r = self.run_cli("login", stdin=f"{EMAIL}\n{PASSWORD}\n\n\n{PASSWORD}\n")
+    def test_a_refused_digest_is_followed_by_the_websites_way_at_once(self):
+        r = self.run_cli("login", stdin=LOGIN)  # the password is typed once
         self.assertEqual(r.returncode, 0, r.stderr)
-        ways = [way for _, way in self.mock.sign_ins()]
-        self.assertEqual(ways[:2], ["digest", "digest"])  # first try: digest only, on both servers
-        self.assertEqual(ways[-1], "password")
+        self.assertEqual([way for _, way in self.mock.sign_ins()], ["digest", "digest", "password"])
         self.assertEqual(self.saved()["signin"], "password")
         with open(self.config) as f:
             self.assertNotIn(PASSWORD, f.read())  # sent to pCloud, still never saved
@@ -275,7 +293,33 @@ class AuthenticatorTests(Base):
     def test_two_factor_wrong_code(self):
         r = self.run_cli("login", stdin=LOGIN + "000000\n")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("Invalid code", r.stderr)
+        self.assertIn("Incorrect security code", r.stderr)
+
+    def test_a_code_typed_with_spaces_is_understood(self):
+        r = self.run_cli("login", stdin=LOGIN + f" {TFA_CODE[:3]} {TFA_CODE[3:]} \n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_enter_alone_is_not_sent_as_a_code(self):
+        r = self.run_cli("login", stdin=LOGIN + "\n" + TFA_CODE + "\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Type the code", r.stdout)
+        self.assertEqual(self.mock.methods().count("tfa_login"), 1)
+
+    def test_a_code_that_came_too_late_restarts_the_step_once(self):
+        self.mock.tfa_timeouts = 1
+        r = self.run_cli("login", stdin=LOGIN + TFA_CODE + "\n" + TFA_CODE + "\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Starting that step again", r.stdout)
+        self.assertEqual(self.mock.methods().count("login"), 2)  # the password was not asked for again
+        self.assertEqual(r.stdout.count("pCloud password"), 1)
+
+    def test_always_too_late_gives_up_instead_of_going_round_in_circles(self):
+        self.mock.tfa_timeouts = 5
+        r = self.run_cli("login", stdin=LOGIN + (TFA_CODE + "\n") * 5)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("timed out", r.stderr)
+        self.assertEqual(self.mock.methods().count("login"), 2)
+        self.assertEqual(self.mock.sign_ins(), [("login", "digest")] * 2)  # and never the password itself
 
     def test_a_second_code_can_be_typed_without_starting_over(self):
         r = self.run_cli("login", stdin=LOGIN + "000000\n" + TFA_CODE + "\n")
@@ -285,7 +329,7 @@ class AuthenticatorTests(Base):
     def test_wrong_codes_never_make_it_send_the_password(self):
         r = self.run_cli("login", stdin=LOGIN + "000000\n" * 5)
         self.assertEqual(r.returncode, 1)
-        self.assertIn("Invalid code", r.stderr)
+        self.assertIn("Incorrect security code", r.stderr)
         self.assertEqual(self.mock.sign_ins(), [("login", "digest")])
         self.assertEqual(self.mock.methods().count("tfa_login"), pcloud.SIGN_IN_TRIES)
 
@@ -313,6 +357,53 @@ class SmsTests(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("tfa_sendcodeviasms", self.mock.methods())
         self.assertIn("SMS", r.stdout)
+        self.assertNotIn("tfa_sendcodeviasysnotification", self.mock.methods())
+
+    def test_when_the_sms_cannot_be_sent_the_pcloud_app_gets_the_code(self):
+        self.mock.sms_error, self.mock.has_devices = 2255, True
+        r = self.run_cli("login", stdin=LOGIN + TFA_CODE + "\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("could not send the login code", r.stdout)
+        self.assertIn("notification from the pCloud app", r.stdout)
+
+    def test_no_way_to_send_the_code_still_lets_one_be_typed(self):
+        self.mock.sms_error = 2255  # and no pCloud app signed in anywhere
+        r = self.run_cli("login", stdin=LOGIN + TFA_CODE + "\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("tfa_sendcodeviasysnotification", self.mock.methods())
+
+
+class EmailCodeTests(Base):
+    """pCloud's website has a step where a code is sent by email. Not seen on a real account yet."""
+
+    def setUp(self):
+        super().setUp()
+        self.mock.email_code = "424242"
+
+    def test_the_code_from_the_email_completes_the_sign_in(self):
+        r = self.run_cli("login", stdin=LOGIN + "424242\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"sent a code by email to {EMAIL}", r.stdout)
+        self.assertEqual(self.mock.methods().count("user/sendemailtfamail"), 1)
+        self.assertEqual([p.get("emailtfacode") for _, m, p in self.mock.calls if m == "login"][-1], "424242")
+        self.assertIn(self.saved()["auth"], self.mock.tokens)
+
+    def test_a_wrong_email_code_can_be_typed_again(self):
+        r = self.run_cli("login", stdin=LOGIN + "111111\n424242\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("newest email", r.stdout)
+
+    def test_wrong_email_codes_end_it_without_trying_other_ways(self):
+        r = self.run_cli("login", stdin=LOGIN + "111111\n" * 5)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Incorrect security code", r.stderr)
+        self.assertEqual(self.mock.sign_ins(), [("login", "digest")])
+        self.assertEqual(self.mock.methods().count("user/checkemailtfacode"), pcloud.SIGN_IN_TRIES)
+
+    def test_email_code_and_then_two_factor(self):
+        self.mock.tfa_type = 2
+        r = self.run_cli("login", stdin=LOGIN + "424242\n" + TFA_CODE + "\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class TooManyTriesTests(Base):
@@ -335,9 +426,27 @@ class CheckTests(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"yt2pcloud {pcloud.VERSION}", r.stdout)
         self.assertIn(f"Signed in to pCloud as {EMAIL}", r.stdout)
-        self.assertIn("/My Music: 2 songs. Playlists: 2.", r.stdout)
+        self.assertIn("/My Music: 2 songs (pCloud has a small picture for 0 of them). Playlists: 2.", r.stdout)
         self.assertIn("All good.", r.stdout)
         self.assertNotIn("login", [m for _, m, _ in self.calls_since(mark)])
+
+    def test_check_says_how_long_the_login_will_last(self):
+        self.logged_in()
+        r = self.run_cli("check")
+        ends = time.localtime(time.time() + pcloud.TOKEN_LIFETIME)
+        unused = time.localtime(time.time() + pcloud.TOKEN_IDLE_LIFETIME)
+        self.assertIn(f"This login lasts until {ends.tm_mday} {pcloud.MONTHS[ends.tm_mon - 1]} {ends.tm_year}.",
+                      r.stdout)
+        self.assertIn(f"would end on {unused.tm_mday} {pcloud.MONTHS[unused.tm_mon - 1]} {unused.tm_year}", r.stdout)
+
+    def test_check_works_when_pcloud_does_not_tell_how_long(self):
+        self.logged_in()
+        for token in self.mock.tokens.values():
+            token["device"] = "something else"  # the login cannot be told apart from the phone's other ones
+        r = self.run_cli("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("This login lasts", r.stdout)
+        self.assertIn("All good.", r.stdout)
 
     def test_check_signs_in_again_when_the_saved_login_died(self):
         self.logged_in()
@@ -364,6 +473,44 @@ class CheckTests(Base):
         r = self.run_cli()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("pcloud.py check", r.stdout)
+
+
+class CoversTests(Base):
+    """"pcloud covers": which songs pCloud can show a small picture for. It only reads."""
+
+    def setUp(self):
+        super().setUp()
+        self.logged_in()
+
+    def test_covers_reports_what_pcloud_has_pictures_for(self):
+        self.mock.add_file("/My Music/Old.m4a", created=1_700_000_000)
+        self.mock.add_file("/My Music/New.m4a", created=1_800_000_000, thumb=True,
+                           tags={"title": "New", "artist": "Somebody"})
+        self.mock.add_file("/My Music/Album/Track.mp3", created=1_750_000_000, thumb=True)
+        self.mock.add_file("/My Music/folder.jpg", thumb=True)  # not a song: not counted
+        mark = len(self.mock.calls)
+        r = self.run_cli("covers")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Songs in pCloud /My Music: 3. pCloud has a small picture for 2.", r.stdout)
+        self.assertIn("  m4a: 1 of 2\n  mp3: 1 of 1\n", r.stdout)
+        self.assertIn("pCloud read a title or artist from inside the file for 1 of them.", r.stdout)
+        newest = r.stdout.split("The newest songs:\n")[1].splitlines()
+        self.assertTrue(newest[0].startswith("  picture     /My Music/New.m4a"), newest)
+        self.assertTrue(newest[2].startswith("  no picture  /My Music/Old.m4a"), newest)
+        self.assertIn("a song marked as having a picture: pCloud made the picture.", r.stdout)
+        self.assertIn("a song marked as having none: pCloud could not make one (code 1014", r.stdout)
+        self.assertEqual({m for _, m, _ in self.calls_since(mark)}, {"listfolder", "getthumblink"})
+
+    def test_covers_before_anything_was_uploaded(self):
+        r = self.run_cli("covers")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("No songs in pCloud /My Music yet.", r.stdout)
+
+    def test_check_counts_the_pictures_too(self):
+        self.mock.add_file("/My Music/One.m4a", thumb=True)
+        self.mock.add_file("/My Music/Two.m4a")
+        r = self.run_cli("check")
+        self.assertIn("2 songs (pCloud has a small picture for 1 of them)", r.stdout)
 
 
 class UploadTests(Base):
@@ -495,7 +642,7 @@ class UploadTests(Base):
         r = self.run_cli("logout")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("auth", self.saved())
-        self.assertEqual(self.mock.tokens, set())
+        self.assertFalse(self.mock.tokens)
 
     def test_find(self):
         self.mock.add_file("/My Music/Daft Punk - Around the World.m4a")
@@ -689,6 +836,33 @@ def _tools_present():
 TERMUX_LIKE = os.name == "posix"
 
 
+def cover_of(path):
+    """The picture stored inside an m4a file: ("JPEG" or "PNG", its bytes), or None when it has none."""
+    with open(path, "rb") as f:
+        data = f.read()
+
+    def boxes(start, end):
+        while start + 8 <= end:
+            size, kind = struct.unpack(">I4s", data[start:start + 8])
+            head = 8
+            if size == 1:
+                size, head = struct.unpack(">Q", data[start + 8:start + 16])[0], 16
+            elif size == 0:
+                size = end - start
+            yield kind, start + head, start + size
+            start += max(size, 8)
+
+    span = (0, len(data))
+    for wanted in (b"moov", b"udta", b"meta", b"ilst", b"covr", b"data"):
+        span = next(((s, e) for kind, s, e in boxes(*span) if kind == wanted), None)
+        if span is None:
+            return None
+        if wanted == b"meta":
+            span = (span[0] + 4, span[1])  # "meta" starts with four bytes of its own
+    kind = struct.unpack(">I", data[span[0]:span[0] + 4])[0]
+    return {13: "JPEG", 14: "PNG"}.get(kind, kind), data[span[0] + 8:span[1]]
+
+
 class ScriptBase(Base):
     def setUp(self):
         super().setUp()
@@ -743,6 +917,45 @@ class ShareScriptTests(ScriptBase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(os.listdir(self.downloads), ["test_tone.m4a"])
         self.assertNotIn("uploadfile", self.mock.methods())
+
+    def page_with_cover(self, picture):
+        """A web page with the tone and a cover picture, the way a video page offers its thumbnail."""
+        media, base = os.path.join(self.tmp, "www"), self.url.rsplit("/", 1)[0]
+        made = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=640x360",
+                               "-frames:v", "1", os.path.join(media, picture)])
+        if made.returncode:
+            self.skipTest(f"this ffmpeg cannot write {picture}")
+        with open(os.path.join(media, "song.html"), "w") as f:
+            f.write(f'<html><head><title>Cover Song</title><meta property="og:image" content="{base}/{picture}">'
+                    '</head><body><audio src="test_tone.m4a"></audio></body></html>')
+        self.url = f"{base}/song.html"
+
+    def downloaded_song(self, r):
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        files = os.listdir(self.downloads)
+        self.assertEqual(len(files), 1, files)  # the song, and no picture file left beside it
+        self.assertTrue(files[0].startswith("Cover Song") and files[0].endswith(".m4a"), files)
+        return os.path.join(self.downloads, files[0])
+
+    def test_the_cover_is_stored_as_a_jpeg_and_the_sound_is_left_alone(self):
+        # YouTube hands out WebP pictures; left to itself yt-dlp stores them as a PNG ten times the size
+        self.page_with_cover("cover.webp")
+        song = self.downloaded_song(self.share("n\n\n"))
+        kind, picture = cover_of(song)
+        self.assertEqual(kind, "JPEG")
+        self.assertEqual(picture[:3], b"\xff\xd8\xff")
+
+        def sound(path):
+            return subprocess.run(["ffmpeg", "-loglevel", "error", "-i", path, "-map", "0:a", "-c", "copy",
+                                   "-f", "md5", "-"], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(sound(song), sound(os.path.join(self.tmp, "www", "test_tone.m4a")))
+
+    def test_a_cover_that_is_already_a_jpeg_is_kept(self):
+        self.page_with_cover("cover.jpg")
+        kind, picture = cover_of(self.downloaded_song(self.share("n\n\n")))
+        self.assertEqual(kind, "JPEG")
+        with open(os.path.join(self.tmp, "www", "cover.jpg"), "rb") as f:
+            self.assertEqual(picture, f.read())
 
     def test_failed_download_says_so(self):
         self.url += ".missing"
@@ -799,6 +1012,39 @@ class ShareFileTests(ScriptBase):
         r = self.script("termux-file-editor", os.path.join(self.tmp, "downloads", "gone.m4a"), "\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("No file was received", r.stdout)
+        self.assertIn("Done. Press Enter to close.", r.stdout)
+
+    def test_a_file_that_is_not_audio_is_pointed_out_before_the_question(self):
+        photo = self.song("Holiday.jpg", folder=os.path.join(self.tmp, "downloads"))
+        r = self.script("termux-file-editor", photo, "n\n\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Holiday.jpg does not look like an audio file.", r.stdout)
+        self.assertNotIn("uploadfile", self.mock.methods())
+        self.assertFalse(os.path.exists(photo))
+
+    def test_shared_words_without_a_link_are_not_uploaded(self):
+        # Termux saves shared text that is not a bare link as a .txt file and hands it over like any file
+        note = self.song("Shopping.txt", data=b"milk, eggs", folder=os.path.join(self.tmp, "downloads"))
+        r = self.script("termux-file-editor", note, "\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("That is text, not a sound file", r.stdout)
+        self.assertNotIn("uploadfile", self.mock.methods())
+        self.assertNotIn("Upload", r.stdout)  # not even asked
+        self.assertFalse(os.path.exists(note))
+
+    def test_a_link_shared_inside_a_sentence_is_treated_as_the_link(self):
+        self.youtube.titles["abcdefghijk"] = "Test: Tone"
+        self.mock.add_file("/My Music/Test： Tone.m4a")
+        text = 'Watch "Test: Tone" on YouTube\n(https://youtu.be/abcdefghijk?si=XyZ).\n'.encode()
+        note = self.song("Watch this.TXT", data=text, folder=os.path.join(self.tmp, "downloads"))
+        r = self.script("termux-file-editor", note, "\n\n\n")  # Enter: not again; Enter: no playlist; Enter: close
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("That is a link", r.stdout)
+        self.assertEqual(self.youtube.asked, ["abcdefghijk"])  # the link arrived whole, without the ")."
+        self.assertIn("Already in pCloud: /My Music/Test： Tone.m4a", r.stdout)
+        self.assertEqual(r.stdout.count("Done. Press Enter to close."), 1)
+        self.assertFalse(os.path.exists(note))
+        self.assertNotIn("uploadfile", self.mock.methods())
 
 
 @unittest.skipUnless(TERMUX_LIKE and shutil.which("bash"), "needs Linux/macOS with bash")
