@@ -869,6 +869,9 @@ def _pick_files():
                 print(f"That number is not in the list: {', '.join(unknown)}.")
                 continue
             # one number that is not in the list may be a word of a name: a year, "Track 07"
+        elif parts and all(p.isdigit() for p in parts):  # digits that make no number: a raised 2, say
+            print(f"That number is not in the list: {choice}.")
+            continue
         key = _search_key(choice)
         hits = [path for path in files if key and key in _search_key(os.path.basename(path))]
         if hits:
