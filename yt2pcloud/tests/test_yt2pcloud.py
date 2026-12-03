@@ -212,6 +212,10 @@ class LoginTests(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.mock.sign_ins(), [("login", "digest")])  # no try was spent on the space
 
+    def test_one_letter_is_not_called_characters(self):
+        r = self.run_cli("login", stdin=f"{EMAIL}\nx\n")
+        self.assertIn("(what was typed is 1 character long).", r.stdout)
+
     def test_a_left_out_space_is_mentioned_when_the_password_is_refused(self):
         r = self.run_cli("login", stdin=f"{EMAIL}\nnope \n")
         self.assertIn("4 characters long; a space at its start or end was left out", r.stdout)
@@ -627,6 +631,18 @@ class SmsTests(Base):
         self.assertIn("could not send the login code", r.stdout)
         self.assertIn("notification from the pCloud app", r.stdout)
 
+    def test_when_no_code_can_be_sent_enter_ends_the_step_with_pclouds_reason(self):
+        self.mock.sms_error = 2255  # and no pCloud app signed in anywhere
+        r = self.run_cli("login", stdin=LOGIN + "\n\n\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("If a code from pCloud reached you a moment ago, type it.", r.stdout)
+        self.assertEqual(r.stdout.count("Login code: "), 1)  # not asked three times for a code that is not coming
+        self.assertIn("pCloud did not send a login code (", r.stderr)
+        self.assertIn("Try again later with:", r.stderr)
+        self.assertNotIn("No two-factor code was typed", r.stderr)
+        self.assertNotIn("tfa_login", self.mock.methods())
+        self.assertEqual(self.mock.sign_ins(), [("login", "digest")])  # and the password is not sent again
+
     def test_no_way_to_send_the_code_still_lets_one_be_typed(self):
         self.mock.sms_error = 2255  # and no pCloud app signed in anywhere
         r = self.run_cli("login", stdin=LOGIN + TFA_CODE + "\n")
@@ -724,6 +740,12 @@ class CheckTests(Base):
         self.assertIn("/My Music: 2 songs (pCloud has a small picture for 0 of them). Playlists: 2.", r.stdout)
         self.assertIn("All good.", r.stdout)
         self.assertNotIn("login", [m for _, m, _ in self.calls_since(mark)])
+
+    def test_check_with_an_empty_upload_folder_does_not_count_pictures(self):
+        self.logged_in()
+        r = self.run_cli("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Upload folder /My Music: no songs yet. Playlists: 2.", r.stdout)
 
     def lifetime_line(self):
         """The line "check" should print about the login this test signed in with."""

@@ -295,6 +295,7 @@ def _two_factor(host, deviceid, response):
         error.other_way = True  # the password was right: sent the other way, the token may come with it
         raise error
     prompt = "Code from your authenticator app: "
+    unsent = None  # pCloud's last word when it could not send the code in any way
     if str(response.get("tfatype")).strip() == "1":  # 1: the code is sent to your phone; 2: an app makes it
         prompt = "Login code: "
         senders = [("tfa_sendcodeviasms", "pCloud sent you a login code by SMS.")]
@@ -305,11 +306,15 @@ def _two_factor(host, deviceid, response):
             try:
                 _call(host, method, {"token": token}, post=True)
                 print(sent)
+                unsent = None
                 break
             except PCloudError as e:
                 if e.result == NETWORK:
                     raise
                 print(f"pCloud could not send the login code ({e}).")
+                unsent = e
+        if unsent:
+            print("If a code from pCloud reached you a moment ago, type it. If not, press Enter and try later.")
     refusal = None
     for tries_left in reversed(range(SIGN_IN_TRIES)):
         try:
@@ -318,6 +323,9 @@ def _two_factor(host, deviceid, response):
             if refusal:
                 raise refusal  # nothing more to read: report what pCloud said about the last code
             raise
+        if not code and unsent:  # no code is on its way, so there is nothing to wait for
+            raise PCloudError(TWO_FACTOR_NEEDED, f"pCloud did not send a login code ({unsent}). "
+                                                 f"Try again later with: {COMMAND} check")
         if not code:  # Enter alone: nothing to send
             refusal = refusal or PCloudError(TWO_FACTOR_NEEDED, "No two-factor code was typed.")
             if not tries_left:
@@ -568,8 +576,8 @@ def login():
             if attempt == SIGN_IN_TRIES - 1:
                 break
             left_out = "; a space at its start or end was left out" if typed != password else ""
-            print(f"pCloud did not accept the password for {email} "
-                  f"(what was typed is {len(password)} characters long{left_out}).")
+            length = "1 character" if len(password) == 1 else f"{len(password)} characters"
+            print(f"pCloud did not accept the password for {email} (what was typed is {length} long{left_out}).")
             print("A phone keyboard can change what you type: a capital first letter, a corrected word.")
             try:
                 visible = _ask("Try again and see the password while you type it? [Y/n] ").strip().lower() \
@@ -1107,11 +1115,13 @@ def cmd_check(cloud):
         print(lifetime)
     songs = [f for f in cloud.library() if _is_audio(f.get("name", ""))]
     pictures = sum(1 for f in songs if f.get("thumb"))
-    if len(songs) == 1:
-        pictures = "pCloud has a small picture for it" if pictures else "pCloud has no small picture for it"
+    if not songs:
+        found = "no songs yet"
+    elif len(songs) == 1:
+        found = f"1 song (pCloud has {'a' if pictures else 'no'} small picture for it)"
     else:
-        pictures = f"pCloud has a small picture for {pictures} of them"
-    print(f"Upload folder {cloud.folder}: {_songs(len(songs))} ({pictures}). Playlists: {len(cloud.playlists())}.")
+        found = f"{len(songs)} songs (pCloud has a small picture for {pictures} of them)"
+    print(f"Upload folder {cloud.folder}: {found}. Playlists: {len(cloud.playlists())}.")
     print("All good.")
 
 
