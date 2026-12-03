@@ -9,7 +9,10 @@ Share a YouTube (or YouTube Music) link to **Termux** on the phone and:
 4. if you say yes, it uploads and shows your pCloud playlists to pick one, several (`1,3`), a new one (`n`), or
    none (Enter).
 
-The same file is never uploaded twice: if it is already in the folder, that copy is used.
+The very same file is never uploaded twice: if it is already in the folder, that copy is used. A different file
+with the same name (the same song downloaded again, for example) is uploaded only after you say yes to
+**"again, as a second copy?"**. A song that is already in the playlist you pick is not added twice either: it
+says "already in" and the playlist's name.
 
 ## The `pcloud` command
 
@@ -19,7 +22,7 @@ After the install, type these in Termux, from any folder:
 | --- | --- |
 | `pcloud check` | Tests the pCloud sign-in. If you are signed out, it signs you in again on the spot. |
 | `pcloud upload` | Lists the newest audio files on the phone. Pick one by number, then the usual questions. |
-| `pcloud find some words` | Is a song with these words in its name already in pCloud? |
+| `pcloud find some words` | Is a song with these words in its name in pCloud? `garcia` also finds "García". |
 | `pcloud covers` | Which songs pCloud has a small picture for (see "Cover pictures" below). |
 | `pcloud playlists` | Your playlists. |
 | `pcloud` | The full list. |
@@ -33,7 +36,8 @@ After the install, type these in Termux, from any folder:
 3. Termux opens and asks the usual questions: upload to pCloud? which playlist?
 
 Termux works on its own copy and removes it afterwards; the original file stays where it was. Or skip the
-sharing and type `pcloud upload`.
+sharing and type `pcloud upload`: it lists the newest audio files on the phone, and a word typed instead of a
+number searches their names.
 
 ## New phone (or first install)
 
@@ -73,29 +77,44 @@ git -C ~/youtube-to-pcloud pull && bash ~/youtube-to-pcloud/yt2pcloud/install.sh
 ## Signing in, and being signed out
 
 - **Your password is never saved.** Only a login token is kept, in `~/.config/yt2pcloud/pcloud.json`.
-- The password is first *proved* to pCloud without being sent (pCloud's "digest" login). Only if pCloud says no to
-  that is it sent, encrypted, the way pCloud's own website sends it. The second way is there because pCloud
-  changed how it answers the first one in late 2026, which is the most likely reason this script could no
-  longer sign in (measured with a made-up account, see `CLAUDE.md`).
-- A login token ends when it goes unused for too long. pCloud's default is 31 days; the script now asks for the
-  longest pCloud allows: 62 days unused, two years in all. `pcloud check` shows the dates pCloud really gave.
-  So if you do not use the script for two months, expect to sign in again: `pcloud check` does it.
-- While you type the password, each letter shows as `*`. If pCloud refuses it, the script offers to let you type
-  it again **visibly**, because a phone keyboard can silently change what you type (a capital first letter, a
-  corrected word, a space at the end).
+- **Why the password "stopped working" in late 2026.** The old script signed in through a pCloud method that
+  no longer accepts a proved password: tested with a made-up account in December 2026, it answers as if nothing
+  had been sent. The script now signs in through `login`, the method pCloud's own apps use. This has not been
+  confirmed with the real account yet.
+- **How the password travels.** First it is *proved* to pCloud without being sent (pCloud's "digest" login).
+  Only if pCloud says no to that is it sent, encrypted, the way pCloud's website sends it. A wrong password and
+  a way pCloud has stopped taking get the same "no", so a password counts as refused only when both ways were.
+  Each password you type gets one try each way and never more, because pCloud blocks a connection after too
+  many tries.
+- **Codes.** If the account uses two-factor, the script asks for the code (it has pCloud send the SMS, or a
+  notification from the pCloud app if the SMS cannot be sent). pCloud's website also has a step where a code is
+  sent by email; the script follows it if pCloud asks.
+- **Being signed out by itself.** A login token ends when it goes unused for too long. pCloud's default is 31
+  days; the script now asks for the longest pCloud allows: 62 days unused, two years in all. `pcloud check` shows
+  the dates pCloud really gave. So if you do not use the script for two months, expect to sign in again:
+  `pcloud check` does it.
+- **Typing the password.** Each letter shows as `*`. Spaces at the start and the end are left out, because a
+  phone keyboard adds one after a word it suggests. If pCloud refuses the password, the script says how many
+  characters arrived and offers to let you type it again **visibly**, because a keyboard can also silently
+  change what you type (a capital first letter, a corrected word). The visible typing happens on a page of its
+  own that is wiped as soon as you press Enter, so the password is not left on the screen.
 
 ## If something goes wrong
 
 - **"pCloud did not accept that email and password"**: say yes to typing it visibly and try again. If the same
   password works at my.pcloud.com in the browser, copy the lines under **"What was tried"** to Claude. They hold
-  no password.
+  no password, no code and no login token.
 - **"Too many login tries"**: pCloud blocks sign-ins from your connection for a while. Wait an hour, or switch
   between Wi-Fi and mobile data.
+- **"If CTRL or ALT is lit"**: a key that is not a letter got into the password, usually because CTRL in the row
+  above the keyboard was switched on. Tap it off and type the password again; nothing was sent to pCloud.
+- **"The sound was saved, but one step went wrong"**: almost always the cover picture could not be made. The
+  song is there, without a cover, and you are asked about the upload as usual.
 - **Every download fails**, for example with `HTTP Error 403`: YouTube changed something and yt-dlp needs updating.
   Run the update command above.
 - **"Sign in to confirm you're not a bot"**: YouTube distrusts the current network for a while. Try later, or switch
   between Wi-Fi and mobile data.
-- **Anything else**: copy what Termux printed and paste it to Claude.
+- **Anything else**: copy what Termux printed and paste it to Claude. Never copy a line that shows your password.
 
 ## "Already in pCloud?"
 
@@ -104,7 +123,8 @@ with the names of the files in your upload folder and its sub-folders. Only lett
 `Song: Live?` matches the file `Song： Live？.m4a`, in any folder and any audio format. Limits: a song you
 renamed, or one whose video was renamed since, is not recognised; two different songs with exactly the same
 title are taken for one (which is why it asks instead of deciding). If the lookup fails for any reason, the
-download simply goes ahead.
+download simply goes ahead. That includes being signed out: the script cannot look into pCloud then, so it
+downloads, and after you say yes to the upload it signs you in, looks, and asks before sending a second copy.
 
 ## Cover pictures
 
@@ -158,8 +178,8 @@ The computer route has not been tried end to end yet; the phone route has.
 ```bash
 python3 pcloud.py check                        # test the sign-in; sign in again if needed
 python3 pcloud.py send "Song.m4a" -p "Chill"   # upload and add to a playlist, no questions
-python3 pcloud.py ask "Song.m4a"               # the same questions the share script asks
-python3 pcloud.py ask                          # pick from the newest audio files on the device ("upload" works too)
+python3 pcloud.py upload "Song.m4a"            # the same questions the share script asks ("ask" works too)
+python3 pcloud.py upload                       # pick from the newest audio files on the device
 python3 pcloud.py find daft punk               # songs in pCloud with these words in the name
 python3 pcloud.py seen "URL"                   # before a download: is this YouTube video in pCloud already?
 python3 pcloud.py covers                       # which songs pCloud has a small picture for
@@ -188,8 +208,9 @@ Plain HTTPS calls to pCloud's public API ([docs.pcloud.com](https://docs.pcloud.
 `uploadfile` to upload, `listfolder` to see what is already there, and `collection_list` /
 `collection_linkfiles` / `collection_create` for playlists (pCloud calls playlists "collections", type 1).
 Accounts live in the EU (`eapi.pcloud.com`) or the US (`api.pcloud.com`); the sign-in tries the EU first and
-follows pCloud's "wrong region" answer (error 2321) if needed. The video title for the "already in pCloud?"
-check comes from YouTube's oEmbed lookup.
+follows pCloud's "wrong region" answer (error 2321) if needed, and afterwards only asks the account's own
+server. Passwords and codes travel in the body of a request, never in its address. The video title for the
+"already in pCloud?" check comes from YouTube's oEmbed lookup.
 
 ## Tests
 
@@ -197,7 +218,7 @@ check comes from YouTube's oEmbed lookup.
 python3 -m unittest discover -s yt2pcloud/tests -v
 ```
 
-They run against a fake pCloud (`tests/mock_pcloud.py`) and a fake YouTube title lookup: sign-in in both regions,
-two-factor, expired tokens, duplicate uploads, playlists, the real share scripts (yt-dlp downloads from a local
-web server, cover picture included), and the installer with fake `pkg`/`pip`. They do not touch a real pCloud
-account.
+They run against a fake pCloud (`tests/mock_pcloud.py`) and a fake YouTube title lookup: sign-in in both regions
+and both ways, two-factor, the email code, expired tokens, duplicate uploads, playlists, the password prompt in
+a real (pseudo-)terminal, the real share scripts (yt-dlp downloads from a local web server, cover picture
+included), and the installer with fake `pkg`/`pip`. They do not touch a real pCloud account.

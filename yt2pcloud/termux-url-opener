@@ -17,9 +17,10 @@ finish() {
 }
 
 # A quick look before the slow part: is this song already in pCloud?
-# It answers 3 only when it is there and you do not want to download it again.
+# It answers 3 only when it is there and you do not want to download it again
+# (130: you pressed Ctrl+C at its question, which does not mean "download").
 python3 "$YT2PCLOUD_HOME/pcloud.py" seen "$1"
-[ $? -eq 3 ] && finish
+case $? in 3 | 130) finish ;; esac
 
 mkdir -p "$DOWNLOAD_DIR"
 saved="$(mktemp)"
@@ -28,7 +29,9 @@ saved="$(mktemp)"
 # The cover is stored as a JPEG. YouTube hands out WebP pictures, which yt-dlp would
 # otherwise store as a PNG of about 1.6 MB per song; the JPEG is about a tenth of that
 # and is the picture format music apps read most reliably.
-yt-dlp --js-runtimes node --no-playlist \
+# --ignore-errors: a step after the download that fails (a cover picture that cannot be
+# read, say) must not cost the song itself.
+yt-dlp --js-runtimes node --no-playlist --ignore-errors \
     -f "bestaudio[ext=m4a]/bestaudio/best" -x --audio-format m4a \
     --embed-thumbnail --convert-thumbnails jpg --ppa "ThumbnailsConvertor+ffmpeg_o:-q:v 3" \
     --add-metadata \
@@ -46,6 +49,15 @@ rm -f "$saved"
 if [ ${#files[@]} -gt 0 ]; then
     echo
     for f in "${files[@]}"; do echo "Saved: $(basename "$f")"; done
+    if [ $status -ne 0 ]; then
+        echo "The sound was saved, but one step went wrong on the way: see the lines with ERROR above."
+        echo "Most often that is the cover picture, and the song then simply has none."
+        # what yt-dlp leaves beside the song when the cover cannot be put inside it:
+        # the picture, and an empty work file
+        for f in "${files[@]}"; do
+            rm -f -- "${f%.*}.webp" "${f%.*}.jpg" "${f%.*}.png" "${f%.*}.temp.${f##*.}"
+        done
+    fi
     python3 "$YT2PCLOUD_HOME/pcloud.py" ask "${files[@]}"
 else
     echo

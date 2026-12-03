@@ -28,6 +28,10 @@ if [ ! -f "$SETTINGS" ]; then
 fi
 # Point the scripts at this copy of the repo.
 sed -i '/^YT2PCLOUD_HOME=/d' "$SETTINGS"
+# A settings file edited by hand may end without a line break: the new line must not be glued to its last one.
+if [ -s "$SETTINGS" ] && [ -n "$(tail -c 1 "$SETTINGS")" ]; then
+    echo >> "$SETTINGS"
+fi
 printf 'YT2PCLOUD_HOME="%s"\n' "$HERE" >> "$SETTINGS"
 
 # The scripts Termux runs when something is shared to it: a link (url-opener) or a file (file-editor).
@@ -55,10 +59,11 @@ fi
 # shellcheck source=/dev/null
 echo "== Downloads go to: $(. "$SETTINGS"; echo "$DOWNLOAD_DIR")"
 echo "== Checking the pCloud sign-in (your password is not saved, only a login token)"
-if ! python3 "$HERE/pcloud.py" check; then
+if ! YT2PCLOUD_COMMAND="pcloud" python3 "$HERE/pcloud.py" check; then
     echo
-    echo "Everything is installed, but the pCloud sign-in did not work."
-    echo "Copy the lines above to Claude, or try again with: pcloud check"
+    echo "Everything is installed, but the pCloud check did not get through: the message above says why."
+    echo "Try again with:  pcloud check"
+    echo "If it keeps failing, copy the lines under \"What was tried\" to Claude. They hold no password."
     exit 1
 fi
 

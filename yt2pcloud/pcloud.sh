@@ -10,4 +10,6 @@ SETTINGS="$HOME/.config/yt2pcloud/settings.sh"
 
 # "pcloud upload" looks for audio files in the download folder first
 export YT2PCLOUD_DOWNLOAD_DIR="$DOWNLOAD_DIR"
+# so that its hints say "pcloud check", not "python3 pcloud.py check"
+export YT2PCLOUD_COMMAND="pcloud"
 exec python3 "$YT2PCLOUD_HOME/pcloud.py" "$@"

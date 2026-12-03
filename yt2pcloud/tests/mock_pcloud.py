@@ -15,7 +15,21 @@ The two-factor answers (2012 wrong code, 1022 no code, 2064 too late, 2255 no mo
 codes) and the email-code step (2360, user/sendemailtfamail, user/checkemailtfacode,
 then "login" again with emailtfacode) follow the code of pCloud's website as read on
 3 December 2026. Nobody has watched the real server give those answers yet, and the
-wording of their messages is a guess.
+wording of their messages is a guess. The website asks whether an email code is needed
+before it sends any password; whether "login" also answers 2360 before it looks at the
+password is not known, so email_code_first lets the tests try both orders.
+
+Playlists: a song that is already in a playlist is refused for that song alone with
+2072, and an unknown playlist is 2065 (docs.pcloud.com, collection_linkfiles; not
+measured).
+
+The list of logins (listtokens): a login is named by the "device" that was sent when it
+was made, and by the User-Agent when none was sent (docs.pcloud.com, global parameters).
+pCloud's website reads a "current" mark on the login that is asking, which the public
+description of listtokens does not mention; marks_current lets the tests try both.
+
+queries keeps the address part of every request, so that a test can check that no
+password and no code ever travels there.
 
 Keep it matching the real server.
 """
@@ -45,15 +59,22 @@ class MockPCloud:
         self.wrong_region_error = wrong_region_error
         self.digest_login = True  # False: "login" refuses the digest form even with the right password
         self.digest_login_error = 2000  # what it answers then
+        self.plain_login = True  # False: "login" refuses the password itself even when it is right
         self.login_error = None  # e.g. 4000: every sign-in is refused with this
         self.has_devices = False  # True: a pCloud app is signed in somewhere, so codes can go there too
         self.sms_error = None  # e.g. 2255: the SMS with the code cannot be sent
         self.tfa_timeouts = 0  # this many code checks answer 2064, "you took too long"
         self.email_code = None  # e.g. "424242": sign-ins also need this code, which pCloud sends by email
+        self.email_code_first = True  # asked for before the password is looked at, as pCloud's website does
+        self.emails_sent = 0
+        self.code_error = None  # e.g. 4000: checking a two-factor or email code is refused with this
+        self.digest_error = None  # 404: getdigest is gone (an HTTP error); another number: it answers that error
+        self.marks_current = True  # listtokens marks the login that is asking, as pCloud's website expects
         self.trusted_devices = set()
         self.digests = set()
         self.tokens = {}  # token -> what listtokens tells about it
         self.calls = []
+        self.queries = []  # (method, what stood in the address after the "?") of every request
         self.folders = {"/": 0}
         self.next_id = 100
         self.files = {}  # fileid -> dict(name, size, folderid, data)
@@ -63,6 +84,7 @@ class MockPCloud:
             {"id": 3, "name": "Most Listened", "type": "audio", "system": True, "ismine": True, "files": []},
         ]
         self.lock = threading.Lock()
+        self.agent = "Python-urllib"
         self.servers = {}
         for region in ("eu", "us"):
             server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler(region))
@@ -135,11 +157,13 @@ class MockPCloud:
             def do_GET(self):
                 url = urllib.parse.urlsplit(self.path)
                 params = dict(urllib.parse.parse_qsl(url.query))
-                self._reply(mock.handle(region, url.path.strip("/"), params, None))
+                mock.queries.append((url.path.strip("/"), url.query))
+                self._reply(mock.handle(region, url.path.strip("/"), params, None, self.headers.get("User-Agent")))
 
             def do_POST(self):
                 url = urllib.parse.urlsplit(self.path)
                 params = dict(urllib.parse.parse_qsl(url.query))
+                mock.queries.append((url.path.strip("/"), url.query))
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 upload = None
                 if self.headers.get_content_type() == "multipart/form-data":
@@ -153,13 +177,14 @@ class MockPCloud:
                             params[name] = part.get_payload(decode=True).decode()
                 else:  # a posted form
                     params.update(urllib.parse.parse_qsl(body.decode()))
-                self._reply(mock.handle(region, url.path.strip("/"), params, upload))
+                self._reply(mock.handle(region, url.path.strip("/"), params, upload, self.headers.get("User-Agent")))
 
         return Handler
 
-    def handle(self, region, method, params, upload):
+    def handle(self, region, method, params, upload, agent="Python-urllib"):
         with self.lock:
             self.calls.append((region, method, params))
+            self.agent = agent
             return self._handle(region, method, params, upload)
 
     def _new_id(self):
@@ -169,7 +194,7 @@ class MockPCloud:
     def _issue_token(self, p):
         token, now = secrets.token_hex(16), int(time.time())
         self.tokens[token] = {
-            "tokenid": self._new_id(), "device": p.get("device", "Python-urllib"), "created": now,
+            "tokenid": self._new_id(), "device": p.get("device") or self.agent, "created": now,
             "expires": now + int(p.get("authexpire", 31536000)),  # pCloud's own defaults: a year,
             "expires_inactive": now + int(p.get("authinactiveexpire", 2678400)),  # or 31 days unused
         }
@@ -186,18 +211,23 @@ class MockPCloud:
                         "location": {"id": 2 if other == "eu" else 1, "api": self.hosts[other],
                                      "binapi": "bin." + self.hosts[other]}}
             return {"result": 2000, "error": "Log in failed."}
+        known = p["username"].lower() == EMAIL
+        code_needed = {"result": 2360, "error": "Verification code required.", "email": EMAIL}
+        needs_code = bool(self.email_code) and p.get("emailtfacode") != self.email_code
+        if known and needs_code and self.email_code_first:
+            return code_needed
         if "password" in p:
-            right = p["password"] == PASSWORD
+            right = p["password"] == PASSWORD and self.plain_login
         else:
             if not self.digest_login:
                 return {"result": self.digest_login_error, "error": "Log in failed."}
             email_hash = hashlib.sha1(p["username"].lower().encode()).hexdigest()
             expected = hashlib.sha1((PASSWORD + email_hash + p.get("digest", "")).encode()).hexdigest()
             right = p.get("digest") in self.digests and p.get("passworddigest") == expected
-        if p["username"].lower() != EMAIL or not right:
+        if not known or not right:
             return {"result": 2000, "error": "Log in failed."}
-        if self.email_code and p.get("emailtfacode") != self.email_code:
-            return {"result": 2360, "error": "Verification code required.", "email": EMAIL}
+        if needs_code:
+            return code_needed
         if self.tfa_type and p.get("deviceid") not in self.trusted_devices:
             # Only "login", the method of pCloud's own client, sends the token that
             # tfa_login needs; a general method leaves it out.
@@ -230,6 +260,10 @@ class MockPCloud:
 
     def _handle(self, region, method, p, upload):
         if method == "getdigest":
+            if self.digest_error == 404:
+                return None
+            if self.digest_error:
+                return {"result": self.digest_error, "error": "Invalid method."}
             digest = secrets.token_hex(8)
             self.digests.add(digest)
             return {"result": 0, "digest": digest}
@@ -254,6 +288,8 @@ class MockPCloud:
                 return {"result": 2000, "error": "Log in failed."}
             if not p.get("code"):
                 return {"result": 1022, "error": "Please provide 'code'."}
+            if self.code_error:
+                return {"result": self.code_error, "error": "Too many login tries from this IP address."}
             if self.tfa_timeouts:
                 self.tfa_timeouts -= 1
                 return {"result": 2064, "error": "Your session timed out. Please, login again."}
@@ -264,8 +300,11 @@ class MockPCloud:
             return self._issue_token(p)
 
         if method == "user/sendemailtfamail":
+            self.emails_sent += 1
             return {"result": 0}
         if method == "user/checkemailtfacode":
+            if self.code_error:
+                return {"result": self.code_error, "error": "Too many login tries from this IP address."}
             if self.email_code and p.get("code") == self.email_code and p.get("email", "").lower() == EMAIL:
                 return {"result": 0}
             return {"result": 2012, "error": "Incorrect security code."}
@@ -290,11 +329,13 @@ class MockPCloud:
             self.tokens.pop(p["auth"], None)
             return {"result": 0, "auth_deleted": True}
         if method == "listtokens":
-            if p.get("timeformat") == "timestamp":
-                return {"result": 0, "tokens": list(self.tokens.values())}
-            return {"result": 0, "tokens": [
-                {k: time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(v)) if k not in ("tokenid", "device")
-                 else v for k, v in token.items()} for token in self.tokens.values()]}
+            tokens = [dict(token, current=True) if key == p["auth"] and self.marks_current else dict(token)
+                      for key, token in self.tokens.items()]
+            if p.get("timeformat") != "timestamp":
+                for token in tokens:
+                    for field in ("created", "expires", "expires_inactive"):
+                        token[field] = time.strftime("%a, %d %b %Y %H:%M:%S +0000", time.gmtime(token[field]))
+            return {"result": 0, "tokens": tokens}
         if method == "getthumblink":
             match = self.files.get(int(p.get("fileid", 0)))
             if not match:
@@ -340,7 +381,8 @@ class MockPCloud:
                 name = f"{stem} ({n}).{ext}"
             fileid = self._new_id()
             self.files[fileid] = {"id": fileid, "name": name, "size": len(data), "folderid": folderid,
-                                  "data": data, "mtime": p.get("mtime"), "created": int(time.time())}
+                                  "data": data, "mtime": p.get("mtime"), "nopartial": p.get("nopartial"),
+                                  "created": int(time.time())}
             meta = {"fileid": fileid, "name": name, "size": len(data), "parentfolderid": folderid}
             return {"result": 0, "fileids": [fileid], "metadata": [meta]}
         if method == "collection_list":
@@ -350,10 +392,13 @@ class MockPCloud:
         if method == "collection_linkfiles":
             col = next((c for c in self.collections if c["id"] == int(p["collectionid"])), None)
             if col is None:
-                return {"result": 2055, "error": "Collection not found."}
+                return {"result": 2065, "error": "Collection not found."}
             results = []
             for fileid in [int(f) for f in p["fileids"].split(",")]:
-                if fileid in self.files:
+                if fileid in col["files"]:
+                    results.append({"fileid": fileid, "result": 2072,
+                                    "message": "Could not add file to collection - already in the collection."})
+                elif fileid in self.files:
                     col["files"].append(fileid)
                     results.append({"fileid": fileid, "result": 0})
                 else:
