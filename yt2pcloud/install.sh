@@ -48,8 +48,9 @@ if [ ! -f "$SETTINGS" ]; then
     # shellcheck disable=SC2016  # $HOME is meant to stay literal; it expands when the file is read
     printf 'DOWNLOAD_DIR="$HOME/storage/shared/%s"\n' "$dir" > "$SETTINGS"
 fi
-# Point the scripts at this copy of the repo.
-sed -i '/^YT2PCLOUD_HOME=/d' "$SETTINGS"
+# Point the scripts at this copy of the repo. A settings file edited on a computer may have Windows
+# line ends: bash would take the "\r" at the end of a line for part of the folder's name, so they go.
+sed -i -e $'s/\r$//' -e '/^YT2PCLOUD_HOME=/d' "$SETTINGS"
 # A settings file edited by hand may end without a line break: the new line must not be glued to its last one.
 if [ -s "$SETTINGS" ] && [ -n "$(tail -c 1 "$SETTINGS")" ]; then
     echo >> "$SETTINGS"
@@ -78,8 +79,9 @@ if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/bin" ] && [ -w "$PREFIX/bin" ]; then
     fi
 fi
 
+# Read the way the share script reads it: its own folder unless the settings name another.
 # shellcheck source=/dev/null
-echo "== Downloads go to: $(. "$SETTINGS"; echo "$DOWNLOAD_DIR")"
+echo "== Downloads go to: $(DOWNLOAD_DIR="$HOME/storage/shared/Music"; . "$SETTINGS"; echo "$DOWNLOAD_DIR")"
 echo "== Checking the pCloud sign-in (your password is not saved, only a login token)"
 if ! YT2PCLOUD_COMMAND="pcloud" python3 "$HERE/pcloud.py" check; then
     echo

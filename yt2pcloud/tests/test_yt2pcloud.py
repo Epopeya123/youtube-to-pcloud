@@ -1581,6 +1581,28 @@ class InstallerTests(Base):
         r = self.install()
         self.assertEqual(len(self.settings().splitlines()), 2)  # and running it again adds no empty lines
 
+    def test_a_settings_file_with_windows_line_ends_keeps_its_folder_name_clean(self):
+        folder = os.path.join(self.tmp, ".config", "yt2pcloud")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "settings.sh"), "wb") as f:  # edited on a computer
+            f.write(b'DOWNLOAD_DIR="$HOME/storage/shared/Podcasts"\r\nYT2PCLOUD_HOME="/old"\r\n')
+        r = self.install(stdin=LOGIN)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(folder, "settings.sh"), "rb") as f:
+            self.assertEqual(f.read().decode(), 'DOWNLOAD_DIR="$HOME/storage/shared/Podcasts"\n'
+                                                f'YT2PCLOUD_HOME="{YT2PCLOUD}"\n')
+        # ... so the share script does not make a second folder called "Podcasts\r"
+        self.assertIn(f"== Downloads go to: {self.tmp}/storage/shared/Podcasts\n", r.stdout)
+
+    def test_a_settings_file_that_names_no_folder_shows_the_folder_the_share_script_will_use(self):
+        folder = os.path.join(self.tmp, ".config", "yt2pcloud")
+        os.makedirs(folder)
+        open(os.path.join(folder, "settings.sh"), "w").close()  # emptied by hand
+        r = self.install(stdin=LOGIN)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"== Downloads go to: {self.tmp}/storage/shared/Music\n", r.stdout)
+        self.assertEqual(self.settings(), f'YT2PCLOUD_HOME="{YT2PCLOUD}"\n')
+
     def test_updating_replaces_our_own_older_script_without_touching_the_backup(self):
         os.makedirs(os.path.dirname(self.opener))
         with open(self.opener, "w") as f:  # what an earlier version of this installer left
