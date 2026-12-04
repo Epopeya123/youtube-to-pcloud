@@ -4,7 +4,8 @@ Share a YouTube (or YouTube Music) link to **Termux** on the phone and:
 
 1. it first looks whether a song with that title is **already in pCloud**. If it is, it says so and asks
    before downloading it again (Enter = no). You can still add the copy in pCloud to a playlist;
-2. the audio downloads with its cover picture, as `.m4a` (YouTube's own AAC audio, not re-encoded);
+2. the audio downloads with its cover picture, as `.mp3` (the kind of file pCloud shows a small picture for
+   in its lists; see "Cover pictures" below);
 3. Termux asks **"Upload to pCloud /My Music? [y/N]"**. Enter or `n` keeps it on the phone only;
 4. if you say yes, it uploads and shows your pCloud playlists to pick one, several (`1,3`), a new one (`n`), or
    none (Enter).
@@ -80,8 +81,8 @@ git -C ~/youtube-to-pcloud pull && bash ~/youtube-to-pcloud/yt2pcloud/install.sh
 - **Your password is never saved.** Only a login token is kept, in `~/.config/yt2pcloud/pcloud.json`.
 - **Why the password "stopped working" in late 2026.** The old script signed in through a pCloud method that
   no longer accepts a proved password: tested with a made-up account in December 2026, it answers as if nothing
-  had been sent. The script now signs in through `login`, the method pCloud's own apps use. This has not been
-  confirmed with the real account yet.
+  had been sent. The script now signs in through `login`, the method pCloud's own apps use. That worked on the
+  phone on 4 December 2026.
 - **How the password travels.** First it is *proved* to pCloud without being sent (pCloud's "digest" login).
   Only if pCloud says no to that is it sent, encrypted, the way pCloud's website sends it. (If sending it was
   the way that worked for your account last time, that way goes first.) A wrong password and a way pCloud has
@@ -133,14 +134,32 @@ downloads, and after you say yes to the upload it signs you in, looks, and asks 
 
 ## Cover pictures
 
-Each song carries its cover inside the file. Since December 2026 the cover is stored as a **JPEG** (before, it was a
-PNG of about 1.6 MB per song, ten times the size).
+Each song carries its cover inside the file, as a JPEG.
 
-Open question: the pCloud app shows the cover in the full-screen player but not in the song lists. pCloud's
-website draws the small pictures only for files that pCloud itself marked as "can make a picture". Whether
-pCloud does that for these files could not be checked without the account. `pcloud covers` reads those marks
-for your songs (it changes nothing). Copy its output to Claude: it tells whether the files can be fixed, or
-whether the app simply does not draw pictures in lists.
+**pCloud's lists show a small picture only for some MP3 files.** The pCloud app showed the cover in the
+full-screen player but not in the song lists. The lists use small pictures that pCloud's servers make, and
+pCloud marks the files it can make one for. `pcloud covers` reads those marks (it changes nothing). On
+4 December 2026 it found: of 273 songs, a picture for 84 of the 212 MP3 files, and for none of the 48 m4a,
+12 opus and 1 wav files.
+
+So a download is now saved as **MP3**, with the cover in the place the old downloader's MP3 files have it
+(a front cover in an "ID3 version 2.3" tag, the only kind pCloud's help page says it reads). What that costs:
+YouTube has no MP3, so the phone converts the sound after the download. That takes some seconds per song,
+makes the file about twice as big, and loses a little quality that is hard to hear (the best MP3 setting is
+used). To keep YouTube's own sound instead (m4a, without a picture in pCloud's lists), paste the first
+line into Termux; the second line brings MP3 back:
+
+```bash
+echo 'AUDIO_FORMAT="m4a"' >> ~/.config/yt2pcloud/settings.sh
+sed -i '/^AUDIO_FORMAT=/d' ~/.config/yt2pcloud/settings.sh
+```
+
+Not known yet: whether pCloud really makes the picture for the MP3 files made this way (after the next
+download, `pcloud covers` shows it: the song at the top of "The newest songs" should say `picture`), and
+whether an m4a file with a JPEG cover would get one too (the m4a files uploaded so far carry a PNG).
+
+Songs that are already in pCloud stay as they are. A picture for them means replacing each file with an MP3
+copy; that is not built.
 
 ## New computer (so Claude can download and upload for you)
 
@@ -167,10 +186,11 @@ Then a video goes to pCloud like this, with the same yt-dlp options as the phone
 
 ```bash
 python youtube-to-pcloud/yt2pcloud/pcloud.py seen "URL"     # optional: is it in pCloud already?
-yt-dlp --js-runtimes node --no-playlist -f "bestaudio[ext=m4a]/bestaudio/best" -x --audio-format m4a \
+yt-dlp --js-runtimes node --no-playlist -f "bestaudio[ext=m4a]/bestaudio/best" \
+    -x --audio-format mp3 --audio-quality 0 --ppa "Metadata+ffmpeg_o:-id3v2_version 3" \
     --embed-thumbnail --convert-thumbnails jpg --ppa "ThumbnailsConvertor+ffmpeg_o:-q:v 3" \
     --add-metadata -o "%(title)s.%(ext)s" "URL"
-python youtube-to-pcloud/yt2pcloud/pcloud.py send "Title.m4a" -p "Chill"
+python youtube-to-pcloud/yt2pcloud/pcloud.py send "Title.mp3" -p "Chill"
 ```
 
 The computer route has not been tried end to end yet; the phone route has.
@@ -182,8 +202,8 @@ The computer route has not been tried end to end yet; the phone route has.
 
 ```bash
 python3 pcloud.py check                        # test the sign-in; sign in again if needed
-python3 pcloud.py send "Song.m4a" -p "Chill"   # upload and add to a playlist, no questions
-python3 pcloud.py upload "Song.m4a"            # the same questions the share script asks ("ask" works too)
+python3 pcloud.py send "Song.mp3" -p "Chill"   # upload and add to a playlist, no questions
+python3 pcloud.py upload "Song.mp3"            # the same questions the share script asks ("ask" works too)
 python3 pcloud.py upload                       # pick from the newest audio files on the device
 python3 pcloud.py find daft punk               # files in pCloud with these words in the name
 python3 pcloud.py seen "URL"                   # before a download: is this YouTube video in pCloud already?
@@ -203,7 +223,11 @@ on a computer that has this repo.
 ```bash
 DOWNLOAD_DIR="$HOME/storage/shared/Music"     # where downloads are saved
 YT2PCLOUD_HOME="/data/data/com.termux/files/home/youtube-to-pcloud/yt2pcloud"
+AUDIO_FORMAT="m4a"                            # only if you want m4a instead of MP3 (see "Cover pictures")
 ```
+
+The installer writes the first two lines and leaves any other line alone, so a line you add stays after an
+update.
 
 ## How it talks to pCloud
 
@@ -225,5 +249,5 @@ python3 -m unittest discover -s yt2pcloud/tests -v
 
 They run against a fake pCloud (`tests/mock_pcloud.py`) and a fake YouTube title lookup: sign-in in both regions
 and both ways, two-factor, the email code, expired tokens, duplicate uploads, playlists, the password prompt in
-a real (pseudo-)terminal, the real share scripts (yt-dlp downloads from a local web server, cover picture
-included), and the installer with fake `pkg`/`pip`. They do not touch a real pCloud account.
+a real (pseudo-)terminal, the real share scripts (yt-dlp downloads from a local web server and converts to MP3,
+cover picture included), and the installer with fake `pkg`/`pip`. They do not touch a real pCloud account.

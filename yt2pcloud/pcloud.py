@@ -32,7 +32,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "2026.12.03"  # shown by "check", so it is clear which copy of the script a phone runs
+VERSION = "2026.12.04"  # shown by "check", so it is clear which copy of the script a phone runs
 
 CONFIG_FILE = os.environ.get("YT2PCLOUD_CONFIG") or os.path.join(
     os.path.expanduser("~"), ".config", "yt2pcloud", "pcloud.json"
@@ -1163,17 +1163,23 @@ def cmd_covers(cloud):
         return
     with_picture = [f for f in songs if f.get("thumb")]
     print(f"Songs in pCloud {cloud.folder}: {len(songs)}. pCloud has a small picture for {len(with_picture)}.")
+    # By kind of file: the picture, and whether pCloud could read the words inside the file at all.
     kinds = {}
     for f in songs:
         kind = os.path.splitext(f.get("name", ""))[1].lower().lstrip(".") or "?"
-        kinds.setdefault(kind, []).append(bool(f.get("thumb")))
-    for kind, flags in sorted(kinds.items()):
-        print(f"  {kind}: {sum(flags)} of {len(flags)}")
-    tagged = sum(1 for f in songs if f.get("title") or f.get("artist") or f.get("album"))
-    print(f"pCloud read a title or artist from inside the file for {tagged} of them.")
+        kinds.setdefault(kind, []).append(f)
+    for kind, files in sorted(kinds.items()):
+        tagged = sum(1 for f in files if f.get("title") or f.get("artist") or f.get("album"))
+        print(f"  {kind}: picture for {sum(1 for f in files if f.get('thumb'))} of {len(files)}; "
+              f"title or artist read from inside the file for {tagged}")
     print("The newest songs:")
     for f in songs[:10]:
         print(f"  {'picture   ' if f.get('thumb') else 'no picture'}  {_describe(f)}")
+    older = with_picture[sum(1 for f in songs[:10] if f.get("thumb")):][:5]
+    if older:  # which songs do have one tells where they came from
+        print("The newest of the other songs that have a picture:")
+        for f in older:
+            print(f"  picture     {_describe(f)}")
     # The flag is pCloud's promise; ask it to really make one picture of each kind.
     samples = [("a song marked as having a picture", next(iter(with_picture), None)),
                ("a song marked as having none", next((f for f in songs if not f.get("thumb")), None))]

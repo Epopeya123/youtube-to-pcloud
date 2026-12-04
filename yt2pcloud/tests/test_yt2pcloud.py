@@ -20,7 +20,7 @@ import time
 import unittest
 import urllib.parse
 
-from mock_pcloud import EMAIL, PASSWORD, TFA_CODE, MockPCloud
+from mock_pcloud import EMAIL, PASSWORD, TFA_CODE, MockPCloud, id3_frames, id3_picture, id3_text
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 YT2PCLOUD = os.path.dirname(HERE)
@@ -850,14 +850,35 @@ class CoversTests(Base):
         r = self.run_cli("covers")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Songs in pCloud /My Music: 3. pCloud has a small picture for 2.", r.stdout)
-        self.assertIn("  m4a: 1 of 2\n  mp3: 1 of 1\n", r.stdout)
-        self.assertIn("pCloud read a title or artist from inside the file for 1 of them.", r.stdout)
+        self.assertIn("  m4a: picture for 1 of 2; title or artist read from inside the file for 1\n"
+                      "  mp3: picture for 1 of 1; title or artist read from inside the file for 0\n", r.stdout)
+        self.assertNotIn("other songs that have a picture", r.stdout)  # all of them are among the newest ten
         newest = r.stdout.split("The newest songs:\n")[1].splitlines()
         self.assertTrue(newest[0].startswith("  picture     /My Music/New.m4a"), newest)
         self.assertTrue(newest[2].startswith("  no picture  /My Music/Old.m4a"), newest)
         self.assertIn("a song marked as having a picture: pCloud made the picture.", r.stdout)
         self.assertIn("a song marked as having none: pCloud could not make one (code 1014", r.stdout)
         self.assertEqual({m for _, m, _ in self.calls_since(mark)}, {"listfolder", "getthumblink"})
+
+    def test_covers_names_older_songs_that_do_have_a_picture(self):
+        # the owner's list, 4 Dec 2026: the ten newest had no picture, 84 older mp3 files had one
+        for n in range(12):
+            self.mock.add_file(f"/My Music/New {n:02}.m4a", created=1_800_000_000 + n, thumb=n == 11)
+        for n in range(7):
+            self.mock.add_file(f"/My Music/Old {n}.mp3", created=1_700_000_000 + n, thumb=True,
+                               tags={"title": f"Old {n}"})
+        self.mock.add_file("/My Music/Oldest.mp3", created=1_600_000_000)
+        r = self.run_cli("covers")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("  m4a: picture for 1 of 12; title or artist read from inside the file for 0\n"
+                      "  mp3: picture for 7 of 8; title or artist read from inside the file for 7\n", r.stdout)
+        newest, older = r.stdout.split("The newest songs:\n")[1].split(
+            "The newest of the other songs that have a picture:\n")
+        self.assertEqual([line.split("/My Music/")[1].split(" (")[0] for line in newest.splitlines()],
+                         [f"New {n:02}.m4a" for n in range(11, 1, -1)])
+        self.assertEqual([line.split("/My Music/")[1].split(" (")[0] for line in older.splitlines()[:5]],
+                         [f"Old {n}.mp3" for n in range(6, 1, -1)])  # not New 11 again: it is shown above
+        self.assertTrue(older.splitlines()[5].startswith("Asked pCloud"), older)
 
     def test_covers_before_anything_was_uploaded(self):
         r = self.run_cli("covers")
@@ -1448,13 +1469,28 @@ def cover_of(path):
     return {13: "JPEG", 14: "PNG"}.get(kind, kind), data[span[0] + 8:span[1]]
 
 
+def picture_in(path):
+    """The cover inside a downloaded song, mp3 or m4a: ("JPEG" or "PNG", its bytes), or None when it has none."""
+    if not path.endswith(".mp3"):
+        return cover_of(path)
+    with open(path, "rb") as f:
+        found = id3_picture(f.read())
+    return found and ({"image/jpeg": "JPEG", "image/png": "PNG"}.get(found[0], found[0]), found[2])
+
+
 class ScriptBase(Base):
     def setUp(self):
         super().setUp()
         self.downloads = os.path.join(self.tmp, "storage", "shared", "Podcasts")
-        os.makedirs(os.path.join(self.tmp, ".config", "yt2pcloud"), exist_ok=True)
-        with open(os.path.join(self.tmp, ".config", "yt2pcloud", "settings.sh"), "w") as f:
+        self.settings = os.path.join(self.tmp, ".config", "yt2pcloud", "settings.sh")
+        os.makedirs(os.path.dirname(self.settings), exist_ok=True)
+        with open(self.settings, "w") as f:
             f.write(f'DOWNLOAD_DIR="{self.downloads}"\nYT2PCLOUD_HOME="{YT2PCLOUD}"\n')
+
+    def setting(self, line):
+        """Add a line to settings.sh, the way the owner would by hand."""
+        with open(self.settings, "a") as f:
+            f.write(line + "\n")
 
     def script(self, name, argument, stdin):
         return subprocess.run(["bash", os.path.join(YT2PCLOUD, name), argument],
@@ -1472,7 +1508,7 @@ class ShareScriptTests(ScriptBase):
         media = os.path.join(self.tmp, "www")
         os.makedirs(media)
         subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
-                        "-c:a", "aac", os.path.join(media, "test_tone.m4a")], check=True)
+                        "-c:a", "aac", os.path.join(media, "test_tone.m4a")], check=True, stdin=subprocess.DEVNULL)
 
         class Quiet(http.server.SimpleHTTPRequestHandler):
             def log_message(self, *args):
@@ -1491,23 +1527,23 @@ class ShareScriptTests(ScriptBase):
     def test_download_then_upload_and_playlist(self):
         r = self.share("y\n2\n\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(os.listdir(self.downloads), ["test_tone.m4a"])
-        self.assertIn("Saved: test_tone.m4a", r.stdout)
-        self.assertEqual(list(self.mock.files_in("/My Music")), ["test_tone.m4a"])
+        self.assertEqual(os.listdir(self.downloads), ["test_tone.mp3"])
+        self.assertIn("Saved: test_tone.mp3", r.stdout)
+        self.assertEqual(list(self.mock.files_in("/My Music")), ["test_tone.mp3"])
         self.assertEqual(len(self.mock.playlist("Gym")["files"]), 1)
         self.assertIn("Done. Press Enter to close.", r.stdout)
 
     def test_download_only(self):
         r = self.share("n\n\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(os.listdir(self.downloads), ["test_tone.m4a"])
+        self.assertEqual(os.listdir(self.downloads), ["test_tone.mp3"])
         self.assertNotIn("uploadfile", self.mock.methods())
 
     def page_with_cover(self, picture):
         """A web page with the tone and a cover picture, the way a video page offers its thumbnail."""
         media, base = os.path.join(self.tmp, "www"), self.url.rsplit("/", 1)[0]
-        made = subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=640x360",
-                               "-frames:v", "1", os.path.join(media, picture)])
+        made = subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360",
+                               "-frames:v", "1", os.path.join(media, picture)], stdin=subprocess.DEVNULL)
         if made.returncode:
             self.skipTest(f"this ffmpeg cannot write {picture}")
         with open(os.path.join(media, "song.html"), "w") as f:
@@ -1515,17 +1551,52 @@ class ShareScriptTests(ScriptBase):
                     '</head><body><audio src="test_tone.m4a"></audio></body></html>')
         self.url = f"{base}/song.html"
 
-    def downloaded_song(self, r):
+    def downloaded_song(self, r, kind=".mp3"):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         files = os.listdir(self.downloads)
         self.assertEqual(len(files), 1, files)  # the song, and no picture file left beside it
-        self.assertTrue(files[0].startswith("Cover Song") and files[0].endswith(".m4a"), files)
+        self.assertTrue(files[0].startswith("Cover Song") and files[0].endswith(kind), files)
         return os.path.join(self.downloads, files[0])
 
-    def test_the_cover_is_stored_as_a_jpeg_and_the_sound_is_left_alone(self):
-        # YouTube hands out WebP pictures; left to itself yt-dlp stores them as a PNG ten times the size
+    def test_a_download_is_an_mp3_with_its_cover_where_pcloud_looks_for_it(self):
+        # pCloud made small pictures only for mp3 files (the owner's account, 4 Dec 2026). The cover goes
+        # where the old downloader put it: a JPEG front cover in an ID3 version 2.3 tag.
+        # YouTube hands out WebP pictures; left to itself yt-dlp stores them as a PNG ten times the size.
         self.page_with_cover("cover.webp")
         song = self.downloaded_song(self.share("n\n\n"))
+        with open(song, "rb") as f:
+            data = f.read()
+        self.assertEqual(data[:4], b"ID3\x03")
+        kind, role, picture = id3_picture(data)
+        self.assertEqual((kind, role), ("image/jpeg", 3))  # 3: the front cover
+        self.assertEqual(picture[:3], b"\xff\xd8\xff")
+        self.assertEqual(id3_text(data, "TIT2"), os.path.basename(song)[:-len(".mp3")])  # the title, as in the name
+        self.assertEqual([name for name, _ in id3_frames(data)[1]].count("APIC"), 1)
+        heard = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                                "stream=codec_name", "-of", "csv=p=0", song], capture_output=True, text=True)
+        self.assertEqual(heard.stdout.strip(), "mp3", heard.stderr)
+
+    def test_pcloud_has_a_small_picture_for_a_song_downloaded_as_mp3_and_none_for_m4a(self):
+        # the whole way: download, upload, then what "pcloud covers" says about the new song
+        self.page_with_cover("cover.webp")
+        r = self.share("y\n\n\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.setting('AUDIO_FORMAT="m4a"')
+        r = self.share("y\n\n\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        stored = self.mock.files_in("/My Music")
+        self.assertEqual({name.rsplit(".", 1)[1]: f["thumb"] for name, f in stored.items()},
+                         {"mp3": True, "m4a": False})
+        r = self.run_cli("covers")
+        self.assertIn("  m4a: picture for 0 of 1; title or artist read from inside the file for 0\n"
+                      "  mp3: picture for 1 of 1; title or artist read from inside the file for 1\n", r.stdout)
+
+    def test_m4a_is_still_there_for_the_asking_and_leaves_the_sound_alone(self):
+        self.page_with_cover("cover.webp")
+        self.setting('AUDIO_FORMAT="m4a"')
+        r = self.share("n\n\n")
+        song = self.downloaded_song(r, ".m4a")
+        self.assertNotIn("AUDIO_FORMAT", r.stdout)
         kind, picture = cover_of(song)
         self.assertEqual(kind, "JPEG")
         self.assertEqual(picture[:3], b"\xff\xd8\xff")
@@ -1535,25 +1606,47 @@ class ShareScriptTests(ScriptBase):
                                    "-f", "md5", "-"], capture_output=True, text=True, check=True).stdout
         self.assertEqual(sound(song), sound(os.path.join(self.tmp, "www", "test_tone.m4a")))
 
+    def test_the_format_setting_is_read_the_way_a_person_types_it(self):
+        self.setting("AUDIO_FORMAT=' M4A '")
+        r = self.share("n\n\n")
+        self.assertEqual(os.listdir(self.downloads), ["test_tone.m4a"])
+        self.assertNotIn("AUDIO_FORMAT", r.stdout)
+
+    def test_a_format_nobody_knows_is_pointed_out_and_mp3_is_used(self):
+        self.setting('AUDIO_FORMAT="flac"')
+        r = self.share("n\n\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f'AUDIO_FORMAT in {self.settings} is "flac": only mp3 and m4a are known. Using mp3.', r.stdout)
+        self.assertEqual(os.listdir(self.downloads), ["test_tone.mp3"])
+
     def test_a_cover_that_is_already_a_jpeg_is_kept(self):
         self.page_with_cover("cover.jpg")
-        kind, picture = cover_of(self.downloaded_song(self.share("n\n\n")))
-        self.assertEqual(kind, "JPEG")
         with open(os.path.join(self.tmp, "www", "cover.jpg"), "rb") as f:
-            self.assertEqual(picture, f.read())
+            original = f.read()
+        self.assertEqual(picture_in(self.downloaded_song(self.share("n\n\n"))), ("JPEG", original))
+        shutil.rmtree(self.downloads)
+        self.setting('AUDIO_FORMAT="m4a"')
+        self.assertEqual(picture_in(self.downloaded_song(self.share("n\n\n"), ".m4a")), ("JPEG", original))
 
     def test_a_cover_that_cannot_be_read_does_not_cost_the_song(self):
-        for picture in ("cover.jpg", "cover.webp"):  # one fails when it is put into the song, one when converted
-            with self.subTest(picture=picture):
-                shutil.rmtree(self.downloads, ignore_errors=True)
-                self.page_with_cover(picture)
-                with open(os.path.join(self.tmp, "www", picture), "wb") as f:
-                    f.write(b"this is not a picture")
-                r = self.share("n\n\n")
-                song = self.downloaded_song(r)  # ... and nothing is left lying beside it
-                self.assertIn("The sound was saved, but one step went wrong", r.stdout)
-                self.assertIsNone(cover_of(song))
-                self.assertIn(f"Upload {os.path.basename(song)} to pCloud", r.stdout)
+        for kind in (".mp3", ".m4a"):
+            for picture in ("cover.jpg", "cover.webp"):  # one fails when it is put into the song, one when converted
+                with self.subTest(kind=kind, picture=picture):
+                    shutil.rmtree(self.downloads, ignore_errors=True)
+                    self.page_with_cover(picture)
+                    with open(os.path.join(self.tmp, "www", picture), "wb") as f:
+                        f.write(b"this is not a picture")
+                    r = self.share("n\n\n")
+                    song = self.downloaded_song(r, kind)  # ... and nothing is left lying beside it
+                    self.assertIn("The sound was saved, but one step went wrong", r.stdout)
+                    self.assertIsNone(picture_in(song))
+                    self.assertIn(f"Upload {os.path.basename(song)} to pCloud", r.stdout)
+                    if kind == ".mp3":  # the title is still in the kind of tag pCloud says it reads
+                        with open(song, "rb") as f:
+                            data = f.read()
+                        self.assertEqual((data[:4], id3_text(data, "TIT2")),
+                                         (b"ID3\x03", os.path.basename(song)[:-len(".mp3")]))
+            self.setting('AUDIO_FORMAT="m4a"')
 
     def test_ctrl_c_at_the_already_there_question_does_not_start_the_download(self):
         # pcloud.py ends with 130 when Ctrl+C is pressed at one of its questions
@@ -1747,6 +1840,16 @@ class InstallerTests(Base):
                                                 f'YT2PCLOUD_HOME="{YT2PCLOUD}"\n')
         # ... so the share script does not make a second folder called "Podcasts\r"
         self.assertIn(f"== Downloads go to: {self.tmp}/storage/shared/Podcasts\n", r.stdout)
+
+    def test_a_line_added_by_hand_stays_after_an_update(self):
+        folder = os.path.join(self.tmp, ".config", "yt2pcloud")
+        os.makedirs(folder)
+        with open(os.path.join(folder, "settings.sh"), "w") as f:  # the README's line for m4a instead of MP3
+            f.write('DOWNLOAD_DIR="$HOME/storage/shared/Podcasts"\nYT2PCLOUD_HOME="/old"\nAUDIO_FORMAT="m4a"\n')
+        r = self.install(stdin=LOGIN)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.settings().splitlines(), ['DOWNLOAD_DIR="$HOME/storage/shared/Podcasts"',
+                                                        'AUDIO_FORMAT="m4a"', f'YT2PCLOUD_HOME="{YT2PCLOUD}"'])
 
     def test_a_settings_file_that_names_no_folder_shows_the_folder_the_share_script_will_use(self):
         folder = os.path.join(self.tmp, ".config", "yt2pcloud")

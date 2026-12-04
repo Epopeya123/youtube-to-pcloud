@@ -5,6 +5,7 @@
 
 DOWNLOAD_DIR="$HOME/storage/shared/Music"
 YT2PCLOUD_HOME="$HOME/youtube-to-pcloud/yt2pcloud"
+AUDIO_FORMAT="mp3"
 SETTINGS="$HOME/.config/yt2pcloud/settings.sh"
 # shellcheck source=/dev/null
 [ -f "$SETTINGS" ] && . "$SETTINGS"
@@ -25,14 +26,31 @@ case $? in 3 | 130) finish ;; esac
 mkdir -p "$DOWNLOAD_DIR"
 saved="$(mktemp)"
 
-# bestaudio[ext=m4a] is YouTube's own AAC audio: saved as-is, no re-encoding.
+# MP3, because pCloud made the small pictures of its song lists only for MP3 files: on the
+# owner's account, 4 December 2026, 84 of 212 mp3 files had one and none of 48 m4a, 12 opus
+# and 1 wav. YouTube has no MP3, so the sound (bestaudio[ext=m4a], YouTube's own AAC) is
+# converted: some seconds per song, and a file about twice the size. --audio-quality 0 is the
+# best MP3 quality, so that the conversion costs as little of the sound as it can.
+# The tag is ID3 version 2.3, the only one pCloud's help page says it reads. yt-dlp writes
+# that version when it puts the cover in; the Metadata line keeps it for a song whose cover
+# could not be put in.
+# AUDIO_FORMAT="m4a" in settings.sh keeps YouTube's sound exactly as it is, without a
+# conversion and, as far as measured, without a picture in pCloud's lists.
+AUDIO_FORMAT="${AUDIO_FORMAT//[[:space:]]/}"
+sound=(-x --audio-format mp3 --audio-quality 0 --ppa "Metadata+ffmpeg_o:-id3v2_version 3")
+case "${AUDIO_FORMAT,,}" in
+    mp3) ;;
+    m4a) sound=(-x --audio-format m4a) ;;
+    *) echo "AUDIO_FORMAT in $SETTINGS is \"$AUDIO_FORMAT\": only mp3 and m4a are known. Using mp3." ;;
+esac
+
 # The cover is stored as a JPEG. YouTube hands out WebP pictures, which yt-dlp would
 # otherwise store as a PNG of about 1.6 MB per song; the JPEG is about a tenth of that
 # and is the picture format music apps read most reliably.
 # --ignore-errors: a step after the download that fails (a cover picture that cannot be
 # read, say) must not cost the song itself.
 yt-dlp --js-runtimes node --no-playlist --ignore-errors \
-    -f "bestaudio[ext=m4a]/bestaudio/best" -x --audio-format m4a \
+    -f "bestaudio[ext=m4a]/bestaudio/best" "${sound[@]}" \
     --embed-thumbnail --convert-thumbnails jpg --ppa "ThumbnailsConvertor+ffmpeg_o:-q:v 3" \
     --add-metadata \
     -o "$DOWNLOAD_DIR/%(title)s.%(ext)s" \

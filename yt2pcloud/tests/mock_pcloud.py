@@ -28,6 +28,17 @@ was made, and by the User-Agent when none was sent (docs.pcloud.com, global para
 pCloud's website reads a "current" mark on the login that is asking, which the public
 description of listtokens does not mention; marks_current lets the tests try both.
 
+Small pictures (a file's "thumb" mark, and getthumblink). Measured on the owner's account
+on 4 December 2026 with "pcloud covers": of 273 songs, 84 of the 212 mp3 files had the
+mark and none of the 48 m4a (the ten newest made by this script, with a PNG cover inside),
+12 opus and 1 wav files; getthumblink made the picture of a song that had the mark and
+answered 1014 "Thumb can not be created from this file type." for the newest m4a. The fake
+therefore marks an uploaded file only when it is an mp3 that starts with an ID3 version 2.3
+tag with a picture in it (an APIC frame), and reads the title, artist and album from that
+tag. That rule is a reading of those numbers, not a measurement: which of the mp3 files
+carry a picture was not seen, pCloud's help page says no more than "pCloud supports ID3
+v2.3 tags only", and nobody had uploaded an m4a with a JPEG cover yet.
+
 queries keeps the address part of every request, so that a test can check that no
 password and no code ever travels there.
 
@@ -53,6 +64,57 @@ PASSWORD = "correct horse"
 TFA_CODE = "123456"
 
 AUDIO = (".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav")
+
+
+def id3_frames(data):
+    """The ID3 tag an mp3 file starts with: (its version, 3 or 4, [(frame name, frame content), ...]).
+
+    (None, []) for a file that does not start with such a tag.
+    """
+    if len(data) < 10 or data[:3] != b"ID3" or data[3] not in (3, 4):
+        return None, []
+
+    def plain(four):  # a number written with seven bits to the byte
+        return (four[0] & 127) << 21 | (four[1] & 127) << 14 | (four[2] & 127) << 7 | (four[3] & 127)
+
+    version, pos, end = data[3], 10, min(10 + plain(data[6:10]), len(data))
+    if data[5] & 0x40:  # an extended header comes before the frames
+        pos += plain(data[10:14]) if version == 4 else 4 + int.from_bytes(data[10:14], "big")
+    frames = []
+    while pos + 10 <= end and data[pos:pos + 4].strip(b"\0"):
+        size = plain(data[pos + 4:pos + 8]) if version == 4 else int.from_bytes(data[pos + 4:pos + 8], "big")
+        frames.append((data[pos:pos + 4].decode("latin-1"), data[pos + 10:pos + 10 + size]))
+        pos += 10 + size
+    return version, frames
+
+
+def id3_picture(data):
+    """The picture in an mp3 file's ID3 tag: (its type, such as "image/jpeg"; its role, 3 = front cover;
+    its bytes), or None when the tag holds none."""
+    for name, content in id3_frames(data)[1]:
+        if name != "APIC" or len(content) < 4:
+            continue
+        mime_end = content.find(b"\0", 1)
+        if mime_end < 0 or mime_end + 2 > len(content):
+            continue
+        start = mime_end + 2  # the words about the picture come next, then the picture itself
+        if content[0] in (1, 2):  # in UTF-16 they end with two zero bytes
+            while start + 2 <= len(content) and content[start:start + 2] != b"\0\0":
+                start += 2
+            start += 2
+        else:
+            start = content.find(b"\0", start) + 1 or len(content)
+        return content[1:mime_end].decode("latin-1"), content[mime_end + 1], content[start:]
+    return None
+
+
+def id3_text(data, frame):
+    """The words of a text frame (TIT2 = title, TPE1 = artist, TALB = album), or None."""
+    for name, content in id3_frames(data)[1]:
+        if name == frame and content:
+            codec = {0: "latin-1", 1: "utf-16", 2: "utf-16-be", 3: "utf-8"}.get(content[0], "latin-1")
+            return content[1:].decode(codec, "replace").rstrip("\0") or None
+    return None
 
 
 class MockPCloud:
@@ -386,9 +448,14 @@ class MockPCloud:
                     n += 1
                 name = f"{stem} ({n}).{ext}"
             fileid = self._new_id()
+            thumb, tags = False, {}
+            if name.lower().endswith(".mp3") and id3_frames(data)[0] == 3:  # see "Small pictures" above
+                thumb = id3_picture(data) is not None
+                tags = {field: words for field, frame in (("title", "TIT2"), ("artist", "TPE1"), ("album", "TALB"))
+                        if (words := id3_text(data, frame))}
             self.files[fileid] = {"id": fileid, "name": name, "size": len(data), "folderid": folderid,
                                   "data": data, "mtime": p.get("mtime"), "nopartial": p.get("nopartial"),
-                                  "created": int(time.time())}
+                                  "created": int(time.time()), "thumb": thumb, "tags": tags}
             meta = {"fileid": fileid, "name": name, "size": len(data), "parentfolderid": folderid}
             return {"result": 0, "fileids": [fileid], "metadata": [meta]}
         if method == "collection_list":
