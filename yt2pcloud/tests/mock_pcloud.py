@@ -40,6 +40,14 @@ carry a picture was not seen, pCloud's help page says no more than "pCloud suppo
 v2.3 tags only", and whether an m4a with a JPEG cover gets the mark is not known (the ten
 newest m4a carry a PNG; what the other 38 carry was not looked at).
 
+thumb_rule lets a test put another rule in its place, slow_thumbs keeps the marks out
+of the first listings, and unmakeable makes getthumblink refuse a file that has the mark.
+
+Removing (deletefile, deletefolder) follows docs.pcloud.com and was never measured: both
+answer with the metadata of what was removed, "isdeleted" set; a folder that still holds
+something is refused with 2006 "Folder is not empty."; a file that is not there is 2009.
+The answer to uploadfile carries the "thumb" mark, as the example in pCloud's docs shows.
+
 queries keeps the address part of every request, so that a test can check that no
 password and no code ever travels there.
 
@@ -140,6 +148,12 @@ class MockPCloud:
         self.digest_error = None  # 404: getdigest is gone (an HTTP error); another number: it answers that error
         self.marks_current = True  # listtokens marks the login that is asking, as pCloud's website expects
         self.garble = None  # tests of malformed answers: a function (method, answer) -> the answer to send
+        self.thumb_rule = None  # a function (name, data) -> bool instead of the rule read from the owner's numbers
+        self.slow_thumbs = 0  # this many listings pass before an upload's picture mark shows
+        self.unmakeable = set()  # names of files that have the mark, but getthumblink refuses with 1014
+        self.upload_error = None  # (how many uploads go through first, the error number of the next one)
+        self.delete_error = None  # e.g. 5000: nothing can be removed
+        self.removed = []  # the names of the files that were removed (they would be in pCloud's Trash)
         self.trusted_devices = set()
         self.digests = set()
         self.tokens = {}  # token -> what listtokens tells about it
@@ -320,10 +334,13 @@ class MockPCloud:
         for f in self.files.values():
             if f["folderid"] == folderid:
                 created = f.get("created") or 0
+                late = f.get("late", 0)  # slow_thumbs: the mark is not there in the first listings
+                f["late"] = max(late - 1, 0)
                 contents.append({
                     "isfolder": False, "name": f["name"], "fileid": f["id"], "size": f["size"],
                     "parentfolderid": folderid, "category": 3 if f["name"].lower().endswith(AUDIO) else 0,
-                    "created": stamp(created), "modified": stamp(created), "thumb": bool(f.get("thumb")),
+                    "created": stamp(created), "modified": stamp(created),
+                    "thumb": bool(f.get("thumb")) and not late,
                     **(f.get("tags") or {}),
                 })
         return {"isfolder": True, "name": path.rsplit("/", 1)[-1] or "/", "folderid": folderid,
@@ -381,7 +398,8 @@ class MockPCloud:
             return {"result": 2012, "error": "Incorrect security code."}
 
         known = ("userinfo", "logout", "listtokens", "createfolderifnotexists", "stat", "uploadfile", "listfolder",
-                 "getthumblink", "collection_list", "collection_linkfiles", "collection_create")
+                 "getthumblink", "deletefile", "deletefolder", "collection_list", "collection_linkfiles",
+                 "collection_create")
         if method not in known:
             return None
 
@@ -411,9 +429,32 @@ class MockPCloud:
             match = self.files.get(int(p.get("fileid", 0)))
             if not match:
                 return {"result": 2009, "error": "File not found."}
-            if not match.get("thumb"):
+            if not match.get("thumb") or match["name"] in self.unmakeable:
                 return {"result": 1014, "error": "Thumb can not be created from this file type."}
             return {"result": 0, "path": f"/thumbs/{match['id']}.jpg", "hosts": ["c1.example.invalid"]}
+        if method == "deletefile":
+            match = self.files.get(int(p.get("fileid", 0)))
+            if not match:
+                return {"result": 2009, "error": "File not found."}
+            if self.delete_error:
+                return {"result": self.delete_error, "error": "Internal error. Try again later."}
+            del self.files[match["id"]]
+            self.removed.append(match["name"])
+            return {"result": 0, "metadata": {"fileid": match["id"], "name": match["name"], "size": match["size"],
+                                              "isfolder": False, "isdeleted": True}}
+        if method == "deletefolder":
+            path = next((q for q, i in self.folders.items() if i == int(p.get("folderid", -1))), None)
+            if path is None:
+                return {"result": 2005, "error": "Directory does not exist."}
+            if path == "/":
+                return {"result": 2007, "error": "Cannot delete the root folder."}
+            if self.files_in(path) or any(q.startswith(path + "/") for q in self.folders):
+                return {"result": 2006, "error": "Folder is not empty."}
+            if self.delete_error:
+                return {"result": self.delete_error, "error": "Internal error. Try again later."}
+            folderid = self.folders.pop(path)
+            return {"result": 0, "metadata": {"folderid": folderid, "name": path.rsplit("/", 1)[-1],
+                                              "isfolder": True, "isdeleted": True}}
         if method == "createfolderifnotexists":
             path = "/" + p["path"].strip("/")
             if path not in self.folders:
@@ -443,6 +484,10 @@ class MockPCloud:
         if method == "uploadfile":
             name, data = upload
             folderid = int(p["folderid"])
+            if self.upload_error:
+                if not self.upload_error[0]:
+                    return {"result": self.upload_error[1], "error": "User is over quota."}
+                self.upload_error = (self.upload_error[0] - 1, self.upload_error[1])
             existing = self.files_in(self.folder_path(folderid))
             if name in existing and p.get("renameifexists"):
                 stem, dot, ext = name.rpartition(".")
@@ -456,10 +501,14 @@ class MockPCloud:
                 thumb = id3_picture(data) is not None
                 tags = {field: words for field, frame in (("title", "TIT2"), ("artist", "TPE1"), ("album", "TALB"))
                         if (words := id3_text(data, frame))}
+            if self.thumb_rule:
+                thumb = bool(self.thumb_rule(name, data))
             self.files[fileid] = {"id": fileid, "name": name, "size": len(data), "folderid": folderid,
                                   "data": data, "mtime": p.get("mtime"), "nopartial": p.get("nopartial"),
-                                  "created": int(time.time()), "thumb": thumb, "tags": tags}
-            meta = {"fileid": fileid, "name": name, "size": len(data), "parentfolderid": folderid}
+                                  "created": int(time.time()), "thumb": thumb, "tags": tags,
+                                  "late": self.slow_thumbs}
+            meta = {"fileid": fileid, "name": name, "size": len(data), "parentfolderid": folderid,
+                    "thumb": thumb and not self.slow_thumbs}
             return {"result": 0, "fileids": [fileid], "metadata": [meta]}
         if method == "collection_list":
             cols = [{k: v for k, v in c.items() if k != "files"} | {"items": len(c["files"])}

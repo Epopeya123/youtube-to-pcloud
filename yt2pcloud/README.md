@@ -29,6 +29,7 @@ After the install, type these in Termux, from any folder:
 | `pcloud upload` | Lists the newest audio files on the phone. Pick one by number, then the usual questions. |
 | `pcloud find some words` | The files in pCloud with these words in their name. `garcia` also finds "García". |
 | `pcloud covers` | Which songs pCloud has a small picture for (see "Cover pictures" below). |
+| `pcloud covertest` | A one-minute test: which kinds of song file pCloud makes a small picture for. |
 | `pcloud playlists` | Your playlists. |
 | `pcloud` | The full list. |
 
@@ -163,11 +164,15 @@ This line brings MP3 back:
 sed -i '/^AUDIO_FORMAT=/d' ~/.config/yt2pcloud/settings.sh
 ```
 
-Not known yet: whether pCloud really makes the picture for the MP3 files made this way (after the next
-download that you upload, `pcloud covers` shows it: the song at the top of "The newest songs" should say
-`picture`), and whether an m4a file with a JPEG cover would get one too. The ten newest m4a files carry a
-PNG; what the other 38 carry was not looked at (the older podcast downloader made m4a files with a JPEG
-cover from July 2026 on, so some of them may be just that).
+Not known yet: whether pCloud really makes the picture for the MP3 files made this way, and whether an m4a
+file with a JPEG cover would get one too. (The ten newest m4a files carry a PNG; what the other 38 carry was
+not looked at. The older podcast downloader made m4a files with a JPEG cover from July 2026 on, so some of
+them may be just that.) **`pcloud covertest`** measures both in about a minute. It puts seven tiny test
+sounds (one three-second tone, saved in seven ways) into a folder of their own in pCloud,
+`/yt2pcloud cover test`, reads which of them pCloud has a small picture for, and removes them again. Your
+songs are not touched. Like anything removed, the test sounds stay in pCloud's Trash for some days. Copy
+what it prints to Claude. After a real download that you upload, `pcloud covers` shows the same for your own
+songs: the one at the top of "The newest songs" should say `picture`.
 
 Songs that are already in pCloud stay as they are. A picture for them means replacing each file with an MP3
 copy; that is not built.
@@ -219,6 +224,7 @@ python3 pcloud.py upload                       # pick from the newest audio file
 python3 pcloud.py find daft punk               # files in pCloud with these words in the name
 python3 pcloud.py seen "URL"                   # before a download: is this YouTube video in pCloud already?
 python3 pcloud.py covers                       # which songs pCloud has a small picture for
+python3 pcloud.py covertest                    # a test: which kinds of song file pCloud makes a picture for
 python3 pcloud.py playlists                    # your playlists
 python3 pcloud.py folder "/My Music"           # change where uploads go
 python3 pcloud.py login / whoami / logout
@@ -247,6 +253,9 @@ Plain HTTPS calls to pCloud's public API ([docs.pcloud.com](https://docs.pcloud.
 `tfa_login`, see `CLAUDE.md`), `userinfo` and `listtokens` for the check, `createfolderifnotexists`, `stat` and
 `uploadfile` to upload, `listfolder` to see what is already there, and `collection_list` /
 `collection_linkfiles` / `collection_create` for playlists (pCloud calls playlists "collections", type 1).
+`pcloud covers` and `pcloud covertest` also ask `getthumblink` whether a small picture can be made. The test
+removes its own test sounds with `deletefile` and its folder with `deletefolder`, which pCloud refuses for a
+folder that still holds something; nothing else in the script removes anything from pCloud.
 Accounts live in the EU (`eapi.pcloud.com`) or the US (`api.pcloud.com`); the sign-in tries the EU first and
 follows pCloud's "wrong region" answer (error 2321) if needed, and afterwards only asks the account's own
 server. Passwords and codes travel in the body of a request, never in its address. The video title for the
@@ -261,4 +270,5 @@ python3 -m unittest discover -s yt2pcloud/tests -v
 They run against a fake pCloud (`tests/mock_pcloud.py`) and a fake YouTube title lookup: sign-in in both regions
 and both ways, two-factor, the email code, expired tokens, duplicate uploads, playlists, the password prompt in
 a real (pseudo-)terminal, the real share scripts (yt-dlp downloads from a local web server and converts to MP3,
-cover picture included), and the installer with fake `pkg`/`pip`. They do not touch a real pCloud account.
+cover picture included), the cover test, and the installer with fake `pkg`/`pip`. They do not touch a real
+pCloud account.

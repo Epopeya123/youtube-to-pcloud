@@ -6,11 +6,13 @@ The share-script tests also need yt-dlp and ffmpeg; they are skipped without the
 Nothing here talks to the real pCloud or the real YouTube.
 """
 
+import base64
 import functools
 import http.server
 import json
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -901,6 +903,267 @@ class CoversTests(Base):
         self.mock.playlist("Gym")["files"].append(fileid)
         r = self.run_cli("playlists")
         self.assertEqual(r.stdout.splitlines(), ["Chill  (0 songs)", "Gym  (1 song)"])
+
+
+def opus_picture(data):
+    """The picture in an opus file: (its type, such as "image/jpeg"; its role, 3 = front cover; its bytes), or None."""
+    packets, packet, pos = [], b"", 0
+    while pos + 27 <= len(data) and data[pos:pos + 4] == b"OggS" and len(packets) < 2:  # page by page
+        sizes = data[pos + 27:pos + 27 + data[pos + 26]]
+        pos += 27 + len(sizes)
+        for size in sizes:
+            packet += data[pos:pos + size]
+            pos += size
+            if size < 255:  # a packet ends with a piece shorter than 255 bytes
+                packets.append(packet)
+                packet = b""
+    if len(packets) < 2 or not packets[1].startswith(b"OpusTags"):
+        return None
+    tags = packets[1]
+    pos = 12 + struct.unpack("<I", tags[8:12])[0]  # past the name of the program that wrote them
+    count = struct.unpack("<I", tags[pos:pos + 4])[0]
+    pos += 4
+    for _ in range(count):
+        size = struct.unpack("<I", tags[pos:pos + 4])[0]
+        name, _, value = tags[pos + 4:pos + 4 + size].partition(b"=")
+        pos += 4 + size
+        if name.upper() == b"METADATA_BLOCK_PICTURE":
+            block = base64.b64decode(value)
+            role, kind_size = struct.unpack(">II", block[:8])
+            kind = block[8:8 + kind_size].decode()
+            at = 8 + kind_size
+            at += 4 + struct.unpack(">I", block[at:at + 4])[0] + 16  # the words about it, then four numbers
+            return kind, role, block[at + 4:at + 4 + struct.unpack(">I", block[at:at + 4])[0]]
+    return None
+
+
+class CoverTestTests(Base):
+    """"pcloud covertest": tiny test sounds show which kinds of song pCloud makes a small picture for."""
+
+    SOUNDS = os.path.join(YT2PCLOUD, "covertest")
+    FOLDER = pcloud.COVER_TEST_FOLDER
+    NAMES = [name for name, _ in pcloud.COVER_TESTS]
+
+    def setUp(self):
+        super().setUp()
+        self.logged_in()
+
+    def sound(self, name):
+        with open(os.path.join(self.SOUNDS, name), "rb") as f:
+            return f.read()
+
+    def table(self, r):
+        """What was printed for each test sound: (picture?, title?, which kind of file)."""
+        lines = r.stdout.split("What pCloud made of them")[1].splitlines()[1:len(self.NAMES) + 1]
+        return [(line[2:12].strip(), line[14:22].strip(), line[24:]) for line in lines]
+
+    def test_each_kind_is_reported_and_nothing_is_left_behind(self):
+        mine = self.mock.add_file("/My Music/Mine.mp3")
+        mark = len(self.mock.calls)
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        asked = "  (asked for one anyway: code 1014)"  # what pCloud said when asked to make the picture all the same
+        self.assertEqual(self.table(r), [  # with the fake's rule: an mp3 with a picture in an ID3 v2.3 tag
+            ("picture", "title", "mp3, JPEG cover (a download now)"),
+            ("no picture", "no title", "mp3, JPEG cover, tag in ID3 version 2.4" + asked),
+            ("picture", "title", "mp3, PNG cover"),
+            ("no picture", "title", "mp3, no cover" + asked),
+            ("no picture", "no title", 'm4a, JPEG cover (AUDIO_FORMAT="m4a")' + asked),
+            ("no picture", "no title", "m4a, PNG cover (downloads until 3 Dec 2026)" + asked),
+            ("no picture", "no title", "opus, JPEG cover" + asked),
+        ])
+        self.assertEqual(r.stdout.count('Code 1014 is pCloud\'s answer "Thumb can not be created from this file '
+                                        'type."'), 1)
+        self.assertIn("a download is now: pCloud has a small picture for it.", r.stdout)
+        self.assertNotIn("MP3 may not be needed", r.stdout)
+        self.assertNotIn("[", r.stdout.split("What pCloud made of them")[1])  # no mark and picture that disagree
+        self.assertIn("The test sounds are removed again", r.stdout)
+        self.assertTrue(r.stdout.rstrip().endswith('Copy everything from "What pCloud made of them" on to Claude.'))
+        # only the test sounds were touched, and they are gone again, with their folder
+        self.assertEqual(list(self.mock.files), [mine])
+        self.assertNotIn(self.FOLDER, self.mock.folders)
+        self.assertEqual(self.mock.removed, self.NAMES)
+        methods = [m for _, m, _ in self.calls_since(mark)]
+        self.assertEqual({m: methods.count(m) for m in methods},
+                         {"createfolderifnotexists": 1, "listfolder": 2, "uploadfile": 7, "getthumblink": 7,
+                          "deletefile": 7, "deletefolder": 1})
+
+    def test_the_test_sounds_are_what_they_are_called(self):
+        self.assertEqual(sorted(n for n in os.listdir(self.SOUNDS) if n != "README.md"), sorted(self.NAMES))
+        told = {}
+        for name in self.NAMES:
+            data = self.sound(name)
+            self.assertLess(len(data), 100_000, name)  # tiny: seven of them go to pCloud and back
+            if name.endswith(".mp3"):
+                kind, role, picture = id3_picture(data) or (None, None, b"")
+                told[name] = (f"ID3 v2.{id3_frames(data)[0]}", kind, role, picture[:4],
+                              id3_text(data, "TIT2"), id3_text(data, "TPE1"))
+            elif name.endswith(".m4a"):
+                kind, picture = cover_of(os.path.join(self.SOUNDS, name))
+                told[name] = (kind, picture[:4])
+            else:
+                kind, role, picture = opus_picture(data)
+                told[name] = (kind, role, picture[:4])
+        jpeg, png, words = b"\xff\xd8\xff\xe0", b"\x89PNG", ("yt2pcloud cover test", "yt2pcloud")
+        self.assertEqual(told, {
+            "test1-mp3-jpeg.mp3": ("ID3 v2.3", "image/jpeg", 3, jpeg, *words),
+            "test2-mp3-jpeg-id3v24.mp3": ("ID3 v2.4", "image/jpeg", 3, jpeg, *words),
+            "test3-mp3-png.mp3": ("ID3 v2.3", "image/png", 3, png, *words),
+            "test4-mp3-no-cover.mp3": ("ID3 v2.3", None, None, b"", *words),
+            "test5-m4a-jpeg.m4a": ("JPEG", jpeg),
+            "test6-m4a-png.m4a": ("PNG", png),
+            "test7-opus-jpeg.opus": ("image/jpeg", 3, jpeg),
+        })
+        # the two the verdict lines speak of
+        self.assertEqual(self.NAMES[0], "test1-mp3-jpeg.mp3")
+        self.assertEqual(self.NAMES[4], "test5-m4a-jpeg.m4a")
+
+    def test_a_file_of_the_owners_in_that_folder_is_never_removed(self):
+        mine = self.mock.add_file(f"{self.FOLDER}/My own.mp3")
+        namesake = self.mock.add_file(f"{self.FOLDER}/test1-mp3-jpeg.mp3", data=b"something else under that name")
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.table(r)[0][:2], ("picture", "title"))  # sent under another name, and still found
+        self.assertEqual(sorted(self.mock.files), sorted([mine, namesake]))
+        self.assertEqual(self.mock.files[namesake]["size"], len(b"something else under that name"))
+        self.assertIn(self.FOLDER, self.mock.folders)
+        self.assertIn(f"The folder {self.FOLDER} holds something else as well, so it was left in pCloud.", r.stdout)
+        self.assertEqual(len(self.mock.removed), 7)
+
+    def test_what_a_run_that_was_cut_short_left_is_cleared_away(self):
+        for name in ("test1-mp3-jpeg.mp3", "test5-m4a-jpeg.m4a"):
+            self.mock.add_file(f"{self.FOLDER}/{name}", data=self.sound(name))
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.mock.files, {})
+        self.assertNotIn(self.FOLDER, self.mock.folders)
+        self.assertEqual(len(self.mock.removed), 9)
+        self.assertEqual(len(self.table(r)), 7)
+
+    def test_marks_that_come_late_are_waited_for(self):
+        self.mock.slow_thumbs = 1  # the first look after the upload shows no mark yet
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("pCloud shows a picture for none of them yet. Looking once more in a moment ...", r.stdout)
+        self.assertEqual([line[0] for line in self.table(r)][:4], ["picture", "no picture", "picture", "no picture"])
+
+    def test_when_pcloud_makes_no_picture_at_all_it_says_so(self):
+        self.mock.thumb_rule = lambda name, data: False
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual({line[0] for line in self.table(r)}, {"no picture"})
+        self.assertIn("a download is now: pCloud has no small picture for it.", r.stdout)
+        self.assertEqual(self.mock.files, {})
+        self.assertNotIn(self.FOLDER, self.mock.folders)
+
+    def test_a_picture_for_m4a_is_pointed_out(self):
+        self.mock.thumb_rule = lambda name, data: name.endswith((".mp3", ".m4a"))
+        r = self.run_cli("covertest")
+        self.assertEqual([line[0] for line in self.table(r)], ["picture"] * 6 + ["no picture"])
+        self.assertIn("It has one for the m4a with a JPEG cover too, so MP3 may not be needed.", r.stdout)
+
+    def test_a_mark_and_a_picture_that_disagree_are_shown(self):
+        self.mock.unmakeable = {"test1-mp3-jpeg.mp3"}  # marked, but the picture cannot be made
+
+        def unmark(method, answer):  # not marked in the list, and yet the picture can be made
+            if method == "listfolder":
+                for item in answer["metadata"].get("contents") or []:
+                    if item.get("name") == "test3-mp3-png.mp3":
+                        item["thumb"] = False
+            return answer
+        self.mock.garble = unmark
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        table = self.table(r)
+        self.assertEqual(table[0], ("picture", "title", "mp3, JPEG cover (a download now)"
+                                    "  [marked as having a picture, but pCloud could not make it: code 1014]"))
+        self.assertEqual(table[2], ("no picture", "title", "mp3, PNG cover"
+                                    "  [not marked as having a picture, yet pCloud made one when asked]"))
+        self.assertIn("a download is now: pCloud has no small picture for it.", r.stdout)
+
+    def test_an_upload_that_fails_still_removes_what_was_sent(self):
+        self.mock.upload_error = (3, 2008)  # the fourth upload is refused
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("pCloud says: User is over quota.", r.stderr)
+        self.assertNotIn("What pCloud made of them", r.stdout)
+        self.assertEqual(self.mock.removed, self.NAMES[:3])
+        self.assertEqual(self.mock.files, {})
+        self.assertNotIn(self.FOLDER, self.mock.folders)
+        self.assertIn("The test sounds are removed again", r.stdout)
+
+    def test_a_clean_up_that_fails_says_what_is_left_and_the_next_run_clears_it(self):
+        self.mock.delete_error = 5000
+        self.env["YT2PCLOUD_COMMAND"] = "pcloud"
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.table(r)), 7)
+        self.assertIn("The clean-up did not finish (pCloud says: Internal error. Try again later.): 7 of the test "
+                      f"sounds are still in pCloud, in {self.FOLDER}. Running pcloud covertest again removes them, "
+                      "or remove that folder in the pCloud app.", r.stdout)
+        self.assertNotIn("The test sounds are removed again", r.stdout)
+        self.assertEqual(len(self.mock.files), 7)
+        self.mock.delete_error = None
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.mock.files, {})
+        self.assertNotIn(self.FOLDER, self.mock.folders)
+        self.assertEqual(len(self.mock.removed), 14)
+
+    def test_an_answer_out_of_shape_ends_with_a_plain_message_and_the_next_run_clears_up(self):
+        seen = []
+
+        def bend(method, answer):  # the second upload is answered without the file's details
+            if method == "uploadfile":
+                seen.append(method)
+                if len(seen) == 2:
+                    answer["metadata"] = []
+            return answer
+        self.mock.garble = bend
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("pCloud answered in a way this test does not expect (IndexError", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        # the first sound is removed; the second cannot be (its number never arrived), so its folder stays
+        self.assertEqual(self.mock.removed, self.NAMES[:1])
+        self.assertEqual([f["name"] for f in self.mock.files.values()], self.NAMES[1:2])
+        self.assertIn(f"The folder {self.FOLDER} holds something else as well, so it was left in pCloud.", r.stdout)
+        self.mock.garble = None
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.mock.files, {})
+        self.assertNotIn(self.FOLDER, self.mock.folders)
+
+    def test_ctrl_c_in_the_middle_still_removes_the_test_sounds(self):
+        self.mock.slow_thumbs = 1  # so that it waits, and can be stopped while it does
+        run = subprocess.Popen([sys.executable, PCLOUD_PY, "covertest"], stdin=subprocess.DEVNULL, text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env, start_new_session=True,
+                               preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        self.addCleanup(run.kill)
+        shown = ""
+        while "Looking once more" not in shown:
+            line = run.stdout.readline()
+            self.assertTrue(line, shown)  # it ended before it got there
+            shown += line
+        self.assertEqual(len(self.mock.files), 7)
+        run.send_signal(signal.SIGINT)
+        rest, errors = run.communicate(timeout=60)
+        self.assertEqual(run.returncode, 130, shown + rest + errors)
+        self.assertNotIn("What pCloud made of them", rest)
+        self.assertIn("The test sounds are removed again", rest)
+        self.assertEqual(self.mock.files, {})
+        self.assertNotIn(self.FOLDER, self.mock.folders)
+
+    def test_without_the_test_sounds_nothing_is_sent(self):
+        alone = os.path.join(self.tmp, "elsewhere", "pcloud.py")
+        os.makedirs(os.path.dirname(alone))
+        shutil.copy(PCLOUD_PY, alone)
+        mark = len(self.mock.calls)
+        r = subprocess.run([sys.executable, alone, "covertest"], input="", text=True, capture_output=True,
+                           env=self.env, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"The test sounds are not in {os.path.join(os.path.dirname(alone), 'covertest')}.", r.stderr)
+        self.assertEqual(self.calls_since(mark), [])
 
 
 class UploadTests(Base):
