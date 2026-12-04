@@ -980,6 +980,10 @@ def _these(paths):
     return os.path.basename(paths[0]) if len(paths) == 1 else f"these {len(paths)} files"
 
 
+def _named(paths):
+    return ", ".join(os.path.basename(path) for path in paths)
+
+
 def cmd_ask(cloud, paths):
     if not paths:
         paths = _pick_files()
@@ -1009,17 +1013,22 @@ def cmd_ask(cloud, paths):
     fileids = [f["fileid"] for f in same.values()]
     if similar:
         # The same name with another size is never sent a second time without a yes of its own.
-        question, again = f"Upload {_these(list(similar))} again, as a second copy?", " again"
-        if all(_kind(_cloud_name(path)) != _kind(twin.get("name", "")) for path, twin in similar.items()):
-            # pCloud has the song only as another kind of file (the m4a of an earlier download, say):
-            # this one was never sent, and the two would stand side by side under their own names
-            question, again = (f"Upload {_these(list(similar))} as well? pCloud will then have both"
-                               f"{' of each' if len(similar) > 1 else ''}."), ""
-        if _yes(_ask(f"\n{question} [y/N] ")):
-            to_upload = to_upload + list(similar)
-        else:
-            fileids += [f["fileid"] for f in similar.values()]
-            print(f"Not uploaded{again}. Using what is already in pCloud.")
+        # A song that pCloud has only as another kind of file (the m4a of an earlier download, say) was
+        # never sent, and would stand beside that one under its own name: it gets a question in its own words.
+        other = [path for path, twin in similar.items() if _kind(_cloud_name(path)) != _kind(twin.get("name", ""))]
+        second = [path for path in similar if path not in other]
+        say = _named if second and other else _these  # two questions: each says which files it is about
+        for group, question, no in (
+                (second, "Upload {} again, as a second copy?", "Not uploaded again."),
+                (other, f"Upload {{}} as well? pCloud will then have both{' of each' if len(other) > 1 else ''}.",
+                 "Not uploaded.")):
+            if not group:
+                continue
+            if _yes(_ask(f"\n{question.format(say(group))} [y/N] ")):
+                to_upload = to_upload + group
+            else:
+                fileids += [similar[path]["fileid"] for path in group]
+                print(f"{no} Using what is already in pCloud.")
     fileids += _upload_all(cloud, to_upload)
     _choose_playlists(cloud, list(dict.fromkeys(fileids)))
 

@@ -26,6 +26,30 @@ case $? in 3 | 130) finish ;; esac
 mkdir -p "$DOWNLOAD_DIR"
 saved="$(mktemp)"
 
+# The download is made in a work folder inside the download folder, and the finished song is
+# moved out of it at the end. Left to itself, yt-dlp takes a file of the same name that is
+# already in the folder (the m4a of an earlier download, or another video with the same
+# title) for the song it was asked for and fetches nothing. This way a song that is already
+# there is replaced only by a complete new download of the very same name, a download that
+# fails costs nothing that was there before, and whatever yt-dlp leaves behind when a step
+# fails goes with the work folder.
+# A work folder left by a download that was killed half-way is cleared a day later.
+find "$DOWNLOAD_DIR/" -maxdepth 1 -type d -name '.yt2pcloud-work.*' -mtime +0 \
+    -exec rm -rf -- {} + 2> /dev/null
+work="$(mktemp -d "$DOWNLOAD_DIR/.yt2pcloud-work.XXXXXX" 2> /dev/null)"
+if [ -z "$work" ] || [ ! -d "$work" ]; then
+    # The way it was before: straight into the folder (--force-overwrites then makes yt-dlp
+    # remove an older file of that name before it starts, and leftovers stay beside the song).
+    echo "No work folder could be made in $DOWNLOAD_DIR: downloading straight into it."
+    work="$DOWNLOAD_DIR"
+fi
+clear_work() {
+    # only ever a folder that this script made
+    case "$work" in "$DOWNLOAD_DIR"/.yt2pcloud-work.*) rm -rf -- "$work" ;; esac
+    rm -f -- "$saved"
+}
+trap clear_work EXIT
+
 # MP3, because pCloud made the small pictures of its song lists only for MP3 files: on the
 # owner's account, 4 December 2026, 84 of 212 mp3 files had one and none of 48 m4a, 12 opus
 # and 1 wav. YouTube has no MP3, so the sound (bestaudio[ext=m4a], YouTube's own AAC) is
@@ -53,24 +77,37 @@ esac
 # and is the picture format music apps read most reliably.
 # --ignore-errors: a step after the download that fails (a cover picture that cannot be
 # read, say) must not cost the song itself.
-# --force-overwrites: a download is a download. Left to itself, yt-dlp takes a file of the
-# same name that is already in the folder (the m4a of an earlier download, or another video
-# with the same title) for the song it was asked for and fetches nothing. This way the new
-# download takes the place of that file.
+# --force-overwrites: a download is a download, never a file that was already there. In the
+# work folder there is nothing to take; it matters when no work folder could be made.
 yt-dlp --js-runtimes node --no-playlist --ignore-errors --force-overwrites \
     -f "bestaudio[ext=m4a]/bestaudio/best" "${sound[@]}" \
     --embed-thumbnail --convert-thumbnails jpg --ppa "ThumbnailsConvertor+ffmpeg_o:-q:v 3" \
     --add-metadata \
-    -o "$DOWNLOAD_DIR/%(title)s.%(ext)s" \
+    -o "$work/%(title)s.%(ext)s" \
     --print-to-file after_move:filepath "$saved" \
     "$1"
 status=$?
 
 files=()
 while IFS= read -r line; do
-    [ -f "$line" ] && files+=("$line")
+    [ -f "$line" ] || continue
+    if [ "$work" != "$DOWNLOAD_DIR" ]; then
+        # out of the work folder: an older file of the very same name makes way for it
+        name="${line##*/}"
+        other="${name%.*} (new).${name##*.}"
+        if mv -f -- "$line" "$DOWNLOAD_DIR/" 2> /dev/null; then
+            line="$DOWNLOAD_DIR/$name"
+        elif mv -fT -- "$line" "$DOWNLOAD_DIR/$other" 2> /dev/null; then
+            # something that cannot make way has its name (a folder, say)
+            line="$DOWNLOAD_DIR/$other"
+        else
+            echo "It could not be moved into $DOWNLOAD_DIR and stays where it is for a day: $line"
+            work="" # so that its folder is not cleared away now
+        fi
+    fi
+    files+=("$line")
 done < "$saved"
-rm -f "$saved"
+clear_work
 
 if [ ${#files[@]} -gt 0 ]; then
     echo
@@ -79,13 +116,7 @@ if [ ${#files[@]} -gt 0 ]; then
         echo "The sound was saved, but one step went wrong on the way: see the lines with ERROR above."
         kept=""
         for f in "${files[@]}"; do
-            # what yt-dlp leaves beside the song when the cover cannot be put inside it:
-            # the picture, and an empty work file
-            rm -f -- "${f%.*}.webp" "${f%.*}.jpg" "${f%.*}.png" "${f%.*}.temp.${f##*.}"
-            if [ "$want" = mp3 ] && [ "${f##*.}" != mp3 ]; then
-                kept="${f##*.}"
-                rm -f -- "${f%.*}.mp3" # the piece of an MP3 that the failed step may have left
-            fi
+            [ "$want" = mp3 ] && [ "${f##*.}" != mp3 ] && kept="${f##*.}"
         done
         if [ -n "$kept" ]; then
             echo "It could not be turned into an MP3, so the song is kept the way it came ($kept)."

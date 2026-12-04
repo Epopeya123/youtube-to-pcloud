@@ -16,8 +16,9 @@ with the same name (the same song downloaded again, for example) is uploaded onl
 download, and the new one is an `.mp3`), the question is **"as well? pCloud will then have both."** A song that
 is already in the playlist you pick is not added twice either: it says "already in" and the playlist's name.
 
-On the phone, a new download takes the place of an older file with the same name in the download folder (and of
-its `.m4a` from an earlier download, when the new one is an `.mp3`).
+On the phone, a new download takes the place of an older file with exactly the same name in the download folder,
+and only once it is complete: a download that fails leaves what was there alone. The `.m4a` of an earlier
+download stays beside the new `.mp3`.
 
 ## The `pcloud` command
 
@@ -198,11 +199,14 @@ On a computer, Claude can do what the share script does ("add this video to my C
    python youtube-to-pcloud/yt2pcloud/pcloud.py check
    ```
 
-Then a video goes to pCloud like this, with the same yt-dlp options as the phone:
+Then a video goes to pCloud like this, with the same yt-dlp options as the phone (`--force-overwrites`: a file
+of the same name that is already in the folder is replaced, where yt-dlp would otherwise take it for the song
+it was asked for and download nothing):
 
 ```bash
 python youtube-to-pcloud/yt2pcloud/pcloud.py seen "URL"     # optional: is it in pCloud already?
-yt-dlp --js-runtimes node --no-playlist -f "bestaudio[ext=m4a]/bestaudio/best" \
+yt-dlp --js-runtimes node --no-playlist --ignore-errors --force-overwrites \
+    -f "bestaudio[ext=m4a]/bestaudio/best" \
     -x --audio-format mp3 --audio-quality 0 --ppa "Metadata+ffmpeg_o:-id3v2_version 3" \
     --embed-thumbnail --convert-thumbnails jpg --ppa "ThumbnailsConvertor+ffmpeg_o:-q:v 3" \
     --add-metadata -o "%(title)s.%(ext)s" "URL"

@@ -1283,12 +1283,34 @@ class UploadTests(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("\nUpload these 2 files as well? pCloud will then have both of each. [y/N] ", r.stdout)
         self.assertEqual(sorted(self.mock.files_in("/My Music")), ["One.m4a", "One.mp3", "Two.m4a", "Two.mp3"])
-        # one of them is there as the same kind of file: that one would be a second copy, so the question says so
-        self.mock.add_file("/My Music/Three.m4a", b"3")
-        r = self.run_cli("ask", self.song("Three.mp3"), self.song("Two.mp3", b"another recording"), stdin="\n\n")
+
+    def test_second_copies_and_other_kinds_of_file_are_asked_about_apart(self):
+        # Two.mp3 would be a second copy of the Two.mp3 in pCloud; Three.mp3 and Four.mp3 were never sent
+        there = {name: self.mock.add_file(f"/My Music/{name}", name.encode())
+                 for name in ("Two.mp3", "Three.m4a", "Four.m4a")}
+        songs = [self.song(name, b"another recording") for name in ("Three.mp3", "Two.mp3", "Four.mp3")]
+        r = self.run_cli("ask", *songs, stdin="\ny\n1\n")  # no second copy; yes to the other two; into Chill
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("\nUpload these 2 files again, as a second copy? [y/N] ", r.stdout)
+        self.assertIn("\nUpload Two.mp3 again, as a second copy? [y/N] ", r.stdout)
         self.assertIn("Not uploaded again. Using what is already in pCloud.", r.stdout)
+        self.assertIn("\nUpload Three.mp3, Four.mp3 as well? pCloud will then have both of each. [y/N] ", r.stdout)
+        self.assertLess(r.stdout.index("as a second copy?"), r.stdout.index("as well?"))
+        files = self.mock.files_in("/My Music")
+        self.assertEqual(sorted(files), ["Four.m4a", "Four.mp3", "Three.m4a", "Three.mp3", "Two.mp3"])
+        self.assertEqual(sorted(self.mock.playlist("Chill")["files"]),
+                         sorted([there["Two.mp3"], files["Three.mp3"]["id"], files["Four.mp3"]["id"]]))
+        # the other way round: a second copy of Two.mp3, and the mp3 of Five is not wanted
+        five = self.mock.add_file("/My Music/Five.m4a", b"5")
+        r = self.run_cli("ask", self.song("Five.mp3"), self.song("Two.mp3", b"a third recording"), stdin="y\n\n2\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("\nUpload Two.mp3 again, as a second copy? [y/N] ", r.stdout)
+        self.assertIn("\nUpload Five.mp3 as well? pCloud will then have both. [y/N] ", r.stdout)
+        self.assertIn("Not uploaded. Using what is already in pCloud.", r.stdout)
+        self.assertNotIn("Not uploaded again.", r.stdout)
+        files = self.mock.files_in("/My Music")
+        self.assertIn("Two (1).mp3", files)
+        self.assertNotIn("Five.mp3", files)
+        self.assertEqual(sorted(self.mock.playlist("Gym")["files"]), sorted([five, files["Two (1).mp3"]["id"]]))
 
     def test_a_new_file_and_a_second_copy_are_two_questions(self):
         # picked together: one song is new, the other has the name of a song in pCloud but is another file
@@ -1831,9 +1853,24 @@ class ShareScriptTests(ScriptBase):
         subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
                         "-c:a", "aac", os.path.join(media, "test_tone.m4a")], check=True, stdin=subprocess.DEVNULL)
 
+        stalled = threading.Event()
+        self.addCleanup(stalled.set)
+
         class Quiet(http.server.SimpleHTTPRequestHandler):
             def log_message(self, *args):
                 pass
+
+            def do_GET(self):
+                if "stalled" in self.path:  # a download that gets nowhere, for the tests that stop one
+                    stalled.wait(120)
+                else:
+                    super().do_GET()
+
+            def do_HEAD(self):
+                if "stalled" in self.path:
+                    stalled.wait(120)
+                else:
+                    super().do_HEAD()
 
         handler = functools.partial(Quiet, directory=media)
         self.web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -1972,11 +2009,12 @@ class ShareScriptTests(ScriptBase):
                               capture_output=True, text=True, stdin=subprocess.DEVNULL)
         return float(told.stdout)
 
-    def test_a_download_takes_the_place_of_an_older_file_of_the_same_name(self):
-        # Left to itself yt-dlp takes such a file for the song it was asked for and fetches nothing:
-        # the m4a of a download from before the change to mp3, or another video with the same title.
-        for old, new in (("test_tone.m4a", "test_tone.mp3"), ("test_tone.mp3", "test_tone.mp3"),
-                         ("test_tone.m4a", "test_tone.m4a")):
+    def test_a_download_takes_the_place_of_an_older_file_of_the_very_same_name_only(self):
+        # Left to itself yt-dlp takes a file that is already there for the song it was asked for and fetches
+        # nothing: the m4a of a download from before the change to mp3, or another video with the same title.
+        for old, new, left in (("test_tone.m4a", "test_tone.mp3", ["test_tone.m4a", "test_tone.mp3"]),
+                               ("test_tone.mp3", "test_tone.mp3", ["test_tone.mp3"]),
+                               ("test_tone.m4a", "test_tone.m4a", ["test_tone.m4a"])):
             with self.subTest(old=old, new=new):
                 shutil.rmtree(self.downloads, ignore_errors=True)
                 self.older_download(old)
@@ -1984,9 +2022,103 @@ class ShareScriptTests(ScriptBase):
                     self.setting('AUDIO_FORMAT="m4a"')
                 r = self.share("n\n\n")
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertEqual(os.listdir(self.downloads), [new])
+                self.assertEqual(sorted(os.listdir(self.downloads)), left)
                 self.assertLess(self.seconds(os.path.join(self.downloads, new)), 3)  # the two seconds on the web
+                if old != new:  # another kind of file is not this download's to replace
+                    self.assertGreater(self.seconds(os.path.join(self.downloads, old)), 4)
                 self.assertNotIn("one step went wrong", r.stdout)
+                self.assertIn(f"Upload {new} to pCloud", r.stdout)
+
+    def test_a_download_that_fails_costs_nothing_that_was_there(self):
+        self.page_with_cover("cover.webp")
+        os.remove(os.path.join(self.tmp, "www", "test_tone.m4a"))  # the page is there, its sound is not
+        self.older_download("Cover Song (1).mp3")
+        self.older_download("Cover Song (1).m4a")
+        r = self.share("\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Download failed", r.stdout)
+        self.assertEqual(sorted(os.listdir(self.downloads)), ["Cover Song (1).m4a", "Cover Song (1).mp3"])
+        for name in os.listdir(self.downloads):
+            self.assertGreater(self.seconds(os.path.join(self.downloads, name)), 4)
+        self.assertNotIn("uploadfile", self.mock.methods())
+
+    def test_what_is_yours_beside_the_song_is_left_alone_when_a_step_fails(self):
+        # the cover cannot be read: yt-dlp leaves "Cover Song (1).webp" behind, in its work folder
+        self.page_with_cover("cover.webp")
+        with open(os.path.join(self.tmp, "www", "cover.webp"), "wb") as f:
+            f.write(b"this is not a picture")
+        os.makedirs(self.downloads)
+        mine = {"Cover Song (1).jpg": b"my own picture", "Cover Song (1).webp": b"mine too",
+                "Cover Song (1).png": b"and this", "Cover Song (1).temp.mp3": b"my notes"}
+        for name, data in mine.items():
+            with open(os.path.join(self.downloads, name), "wb") as f:
+                f.write(data)
+        r = self.share("n\n\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("The sound was saved, but one step went wrong", r.stdout)
+        self.assertEqual(sorted(os.listdir(self.downloads)), sorted([*mine, "Cover Song (1).mp3"]))
+        for name, data in mine.items():
+            with open(os.path.join(self.downloads, name), "rb") as f:
+                self.assertEqual(f.read(), data, name)
+
+    def test_a_work_folder_left_by_a_download_that_was_killed_is_cleared_a_day_later(self):
+        two_days_ago = time.time() - 2 * 86400
+        for name, when in ((".yt2pcloud-work.killed", two_days_ago), (".yt2pcloud-work.running", None),
+                           (".thumbnails", two_days_ago), ("yt2pcloud-work.mine", two_days_ago)):
+            folder = os.path.join(self.downloads, name)
+            os.makedirs(folder)
+            with open(os.path.join(folder, "half a song.m4a.part"), "wb") as f:
+                f.write(b"half")
+            if when:
+                os.utime(folder, (when, when))
+        r = self.share("n\n\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(os.listdir(self.downloads)),
+                         [".thumbnails", ".yt2pcloud-work.running", "test_tone.mp3", "yt2pcloud-work.mine"])
+
+    def test_a_folder_that_has_the_songs_name_does_not_cost_the_download(self):
+        os.makedirs(os.path.join(self.downloads, "test_tone.mp3", "something of mine"))
+        r = self.share("y\n\n\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Saved: test_tone (new).mp3", r.stdout)
+        self.assertEqual(sorted(os.listdir(self.downloads)), ["test_tone (new).mp3", "test_tone.mp3"])
+        self.assertEqual(os.listdir(os.path.join(self.downloads, "test_tone.mp3")), ["something of mine"])
+        self.assertEqual(list(self.mock.files_in("/My Music")), ["test_tone (new).mp3"])
+
+    def test_without_a_work_folder_the_download_goes_straight_into_the_folder(self):
+        stub = os.path.join(self.tmp, "no-mktemp-d")
+        os.makedirs(stub)
+        with open(os.path.join(stub, "mktemp"), "w") as f:
+            f.write(f'#!/bin/sh\n[ "$1" = -d ] && exit 1\nexec "{shutil.which("mktemp")}" "$@"\n')
+        os.chmod(os.path.join(stub, "mktemp"), 0o755)
+        self.env["PATH"] = stub + os.pathsep + self.env["PATH"]
+        self.older_download("test_tone.m4a")
+        r = self.share("y\n\n\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"No work folder could be made in {self.downloads}: downloading straight into it.", r.stdout)
+        self.assertEqual(os.listdir(self.downloads), ["test_tone.mp3"])
+        self.assertLess(self.seconds(os.path.join(self.downloads, "test_tone.mp3")), 3)  # not the older file's sound
+        self.assertEqual(list(self.mock.files_in("/My Music")), ["test_tone.mp3"])
+
+    def test_a_download_that_is_stopped_half_way_leaves_no_work_folder(self):
+        self.url = self.url.replace("test_tone", "stalled_tone")
+        for stop in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):  # Ctrl+C; Termux closed; the session ended
+            with self.subTest(stop=stop.name):
+                shutil.rmtree(self.downloads, ignore_errors=True)
+                run = subprocess.Popen(["bash", os.path.join(YT2PCLOUD, "termux-url-opener"), self.url],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True, env=self.env, start_new_session=True,
+                                       preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+                self.addCleanup(run.kill)
+                waited = time.time()
+                while not (os.path.isdir(self.downloads) and os.listdir(self.downloads)):
+                    self.assertLess(time.time() - waited, 60, "the download never started")
+                    time.sleep(0.1)
+                self.assertTrue(os.listdir(self.downloads)[0].startswith(".yt2pcloud-work."))
+                time.sleep(1)  # yt-dlp is now waiting for the web server
+                os.killpg(run.pid, stop)
+                shown, _ = run.communicate(timeout=60)
+                self.assertEqual(os.listdir(self.downloads), [], shown)
 
     def ffmpeg_without_mp3(self, leaves_a_piece):
         """An ffmpeg that cannot write MP3, as some builds cannot; everything else goes to the real one."""
@@ -2011,9 +2143,9 @@ class ShareScriptTests(ScriptBase):
                 self.ffmpeg_without_mp3(leaves_a_piece)
                 r = self.share("n\n\n")
                 song = self.downloaded_song(r, ".m4a")  # ... and no piece of an mp3 beside it
-                if leaves_a_piece:  # it was there: the stand-in wrote down where it put it
+                if leaves_a_piece:  # there was one: the stand-in wrote down where it put it
                     with open(os.path.join(self.tmp, "no-mp3", "piece")) as f:
-                        self.assertEqual(f.read().strip(), song[:-len(".m4a")] + ".mp3")
+                        self.assertTrue(f.read().strip().endswith("/" + os.path.basename(song)[:-len(".m4a")] + ".mp3"))
                 self.assertIn("ERROR: audio conversion failed", r.stdout + r.stderr)
                 self.assertIn("The sound was saved, but one step went wrong", r.stdout)
                 self.assertIn("It could not be turned into an MP3, so the song is kept the way it came (m4a).\n"
