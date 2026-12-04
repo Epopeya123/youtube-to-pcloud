@@ -37,7 +37,8 @@ therefore marks an uploaded file only when it is an mp3 that starts with an ID3 
 tag with a picture in it (an APIC frame), and reads the title, artist and album from that
 tag. That rule is a reading of those numbers, not a measurement: which of the mp3 files
 carry a picture was not seen, pCloud's help page says no more than "pCloud supports ID3
-v2.3 tags only", and nobody had uploaded an m4a with a JPEG cover yet.
+v2.3 tags only", and whether an m4a with a JPEG cover gets the mark is not known (the ten
+newest m4a carry a PNG; what the other 38 carry was not looked at).
 
 queries keeps the address part of every request, so that a test can check that no
 password and no code ever travels there.
@@ -79,6 +80,8 @@ def id3_frames(data):
 
     version, pos, end = data[3], 10, min(10 + plain(data[6:10]), len(data))
     if data[5] & 0x40:  # an extended header comes before the frames
+        if len(data) < 14:  # ... but the file ends before it
+            return version, []
         pos += plain(data[10:14]) if version == 4 else 4 + int.from_bytes(data[10:14], "big")
     frames = []
     while pos + 10 <= end and data[pos:pos + 4].strip(b"\0"):

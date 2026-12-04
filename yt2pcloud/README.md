@@ -4,16 +4,20 @@ Share a YouTube (or YouTube Music) link to **Termux** on the phone and:
 
 1. it first looks whether a song with that title is **already in pCloud**. If it is, it says so and asks
    before downloading it again (Enter = no). You can still add the copy in pCloud to a playlist;
-2. the audio downloads with its cover picture, as `.mp3` (the kind of file pCloud shows a small picture for
-   in its lists; see "Cover pictures" below);
+2. the audio downloads with its cover picture, as `.mp3` (the only kind of file pCloud made a small picture
+   for in your lists so far; see "Cover pictures" below);
 3. Termux asks **"Upload to pCloud /My Music? [y/N]"**. Enter or `n` keeps it on the phone only;
 4. if you say yes, it uploads and shows your pCloud playlists to pick one, several (`1,3`), a new one (`n`), or
    none (Enter).
 
 The very same file is never uploaded twice: if it is already in the folder, that copy is used. A different file
 with the same name (the same song downloaded again, for example) is uploaded only after you say yes to
-**"again, as a second copy?"**. A song that is already in the playlist you pick is not added twice either: it
-says "already in" and the playlist's name.
+**"again, as a second copy?"**. When pCloud has the song only as another kind of file (the `.m4a` of an earlier
+download, and the new one is an `.mp3`), the question is **"as well? pCloud will then have both."** A song that
+is already in the playlist you pick is not added twice either: it says "already in" and the playlist's name.
+
+On the phone, a new download takes the place of an older file with the same name in the download folder (and of
+its `.m4a` from an earlier download, when the new one is an `.mp3`).
 
 ## The `pcloud` command
 
@@ -146,17 +150,24 @@ So a download is now saved as **MP3**, with the cover in the place the old downl
 (a front cover in an "ID3 version 2.3" tag, the only kind pCloud's help page says it reads). What that costs:
 YouTube has no MP3, so the phone converts the sound after the download. That takes some seconds per song,
 makes the file about twice as big, and loses a little quality that is hard to hear (the best MP3 setting is
-used). To keep YouTube's own sound instead (m4a, without a picture in pCloud's lists), paste the first
-line into Termux; the second line brings MP3 back:
+used). To keep YouTube's own sound instead (m4a, so far without a picture in pCloud's lists), paste this
+line into Termux:
 
 ```bash
-echo 'AUDIO_FORMAT="m4a"' >> ~/.config/yt2pcloud/settings.sh
+printf '\nAUDIO_FORMAT="m4a"\n' >> ~/.config/yt2pcloud/settings.sh
+```
+
+This line brings MP3 back:
+
+```bash
 sed -i '/^AUDIO_FORMAT=/d' ~/.config/yt2pcloud/settings.sh
 ```
 
 Not known yet: whether pCloud really makes the picture for the MP3 files made this way (after the next
-download, `pcloud covers` shows it: the song at the top of "The newest songs" should say `picture`), and
-whether an m4a file with a JPEG cover would get one too (the m4a files uploaded so far carry a PNG).
+download that you upload, `pcloud covers` shows it: the song at the top of "The newest songs" should say
+`picture`), and whether an m4a file with a JPEG cover would get one too. The ten newest m4a files carry a
+PNG; what the other 38 carry was not looked at (the older podcast downloader made m4a files with a JPEG
+cover from July 2026 on, so some of them may be just that).
 
 Songs that are already in pCloud stay as they are. A picture for them means replacing each file with an MP3
 copy; that is not built.

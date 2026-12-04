@@ -732,6 +732,11 @@ def _is_audio(filename):
     return os.path.splitext(filename)[1].lower() in AUDIO_EXTENSIONS
 
 
+def _kind(filename):
+    """The kind of file a name says it is: "mp3", "m4a"."""
+    return os.path.splitext(filename)[1].lower().lstrip(".")
+
+
 def _matches(library, key):
     return [f for f in library if key and _song_key(f.get("name", "")) == key]
 
@@ -942,8 +947,10 @@ def _sort_out(paths, library):
             same[path] = exact
             print(f"Already in pCloud: {_describe(exact)}")
         elif twins:
-            similar[path] = twins[0]
-            print(f"A song with this name is already in pCloud: {_describe(twins[0])}")
+            # the one most like this file: the same name before the same kind of file before any other
+            twin = min(twins, key=lambda f: (f.get("name") != name, _kind(f.get("name", "")) != _kind(name)))
+            similar[path] = twin
+            print(f"A song with this name is already in pCloud: {_describe(twin)}")
         else:
             fresh.append(path)
     return same, similar, fresh
@@ -986,11 +993,17 @@ def cmd_ask(cloud, paths):
     fileids = [f["fileid"] for f in same.values()]
     if similar:
         # The same name with another size is never sent a second time without a yes of its own.
-        if _yes(_ask(f"\nUpload {_these(list(similar))} again, as a second copy? [y/N] ")):
+        question, again = f"Upload {_these(list(similar))} again, as a second copy?", " again"
+        if all(_kind(_cloud_name(path)) != _kind(twin.get("name", "")) for path, twin in similar.items()):
+            # pCloud has the song only as another kind of file (the m4a of an earlier download, say):
+            # this one was never sent, and the two would stand side by side under their own names
+            question, again = (f"Upload {_these(list(similar))} as well? pCloud will then have both"
+                               f"{' of each' if len(similar) > 1 else ''}."), ""
+        if _yes(_ask(f"\n{question} [y/N] ")):
             to_upload = to_upload + list(similar)
         else:
             fileids += [f["fileid"] for f in similar.values()]
-            print("Not uploaded again. Using what is already in pCloud.")
+            print(f"Not uploaded{again}. Using what is already in pCloud.")
     fileids += _upload_all(cloud, to_upload)
     _choose_playlists(cloud, list(dict.fromkeys(fileids)))
 
@@ -1166,7 +1179,7 @@ def cmd_covers(cloud):
     # By kind of file: the picture, and whether pCloud could read the words inside the file at all.
     kinds = {}
     for f in songs:
-        kind = os.path.splitext(f.get("name", ""))[1].lower().lstrip(".") or "?"
+        kind = _kind(f.get("name", "")) or "?"
         kinds.setdefault(kind, []).append(f)
     for kind, files in sorted(kinds.items()):
         tagged = sum(1 for f in files if f.get("title") or f.get("artist") or f.get("album"))

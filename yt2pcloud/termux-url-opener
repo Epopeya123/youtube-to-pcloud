@@ -37,10 +37,14 @@ saved="$(mktemp)"
 # AUDIO_FORMAT="m4a" in settings.sh keeps YouTube's sound exactly as it is, without a
 # conversion and, as far as measured, without a picture in pCloud's lists.
 AUDIO_FORMAT="${AUDIO_FORMAT//[[:space:]]/}"
+want=mp3
 sound=(-x --audio-format mp3 --audio-quality 0 --ppa "Metadata+ffmpeg_o:-id3v2_version 3")
 case "${AUDIO_FORMAT,,}" in
     mp3) ;;
-    m4a) sound=(-x --audio-format m4a) ;;
+    m4a)
+        want=m4a
+        sound=(-x --audio-format m4a)
+        ;;
     *) echo "AUDIO_FORMAT in $SETTINGS is \"$AUDIO_FORMAT\": only mp3 and m4a are known. Using mp3." ;;
 esac
 
@@ -49,7 +53,11 @@ esac
 # and is the picture format music apps read most reliably.
 # --ignore-errors: a step after the download that fails (a cover picture that cannot be
 # read, say) must not cost the song itself.
-yt-dlp --js-runtimes node --no-playlist --ignore-errors \
+# --force-overwrites: a download is a download. Left to itself, yt-dlp takes a file of the
+# same name that is already in the folder (the m4a of an earlier download, or another video
+# with the same title) for the song it was asked for and fetches nothing. This way the new
+# download takes the place of that file.
+yt-dlp --js-runtimes node --no-playlist --ignore-errors --force-overwrites \
     -f "bestaudio[ext=m4a]/bestaudio/best" "${sound[@]}" \
     --embed-thumbnail --convert-thumbnails jpg --ppa "ThumbnailsConvertor+ffmpeg_o:-q:v 3" \
     --add-metadata \
@@ -69,12 +77,22 @@ if [ ${#files[@]} -gt 0 ]; then
     for f in "${files[@]}"; do echo "Saved: $(basename "$f")"; done
     if [ $status -ne 0 ]; then
         echo "The sound was saved, but one step went wrong on the way: see the lines with ERROR above."
-        echo "Most often that is the cover picture, and the song then simply has none."
-        # what yt-dlp leaves beside the song when the cover cannot be put inside it:
-        # the picture, and an empty work file
+        kept=""
         for f in "${files[@]}"; do
+            # what yt-dlp leaves beside the song when the cover cannot be put inside it:
+            # the picture, and an empty work file
             rm -f -- "${f%.*}.webp" "${f%.*}.jpg" "${f%.*}.png" "${f%.*}.temp.${f##*.}"
+            if [ "$want" = mp3 ] && [ "${f##*.}" != mp3 ]; then
+                kept="${f##*.}"
+                rm -f -- "${f%.*}.mp3" # the piece of an MP3 that the failed step may have left
+            fi
         done
+        if [ -n "$kept" ]; then
+            echo "It could not be turned into an MP3, so the song is kept the way it came ($kept)."
+            echo "pCloud may show no small picture for it."
+        else
+            echo "Most often that is the cover picture, and the song then simply has none."
+        fi
     fi
     python3 "$YT2PCLOUD_HOME/pcloud.py" ask "${files[@]}"
 else

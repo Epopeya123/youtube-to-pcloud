@@ -976,10 +976,56 @@ class UploadTests(Base):
         r = self.run_cli("ask", self.song("song - live.m4a"), stdin="\n2\n")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("already in pCloud: /My Music/Old stuff/Song： Live？.mp3", r.stdout)
+        self.assertIn("Upload song - live.m4a as well? pCloud will then have both. [y/N]", r.stdout)
         self.assertIn("uploaded ", r.stdout)
         self.assertIn(" Nov 2026", r.stdout)
         self.assertNotIn("uploadfile", self.mock.methods())
         self.assertEqual(self.mock.playlist("Gym")["files"], [existing])
+
+    def test_an_mp3_of_a_song_that_pcloud_has_as_m4a_is_not_called_a_second_copy(self):
+        # downloads are mp3 now; the same song from before that is in pCloud as an m4a
+        self.mock.add_file("/My Music/Song.m4a", b"the older download")
+        r = self.run_cli("ask", self.song("Song.mp3"), stdin="y\n\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("A song with this name is already in pCloud: /My Music/Song.m4a", r.stdout)
+        self.assertIn("\nUpload Song.mp3 as well? pCloud will then have both. [y/N] ", r.stdout)
+        self.assertNotIn("again", r.stdout)
+        self.assertNotIn("in pCloud it is called", r.stdout)  # it keeps its own name
+        self.assertEqual(sorted(self.mock.files_in("/My Music")), ["Song.m4a", "Song.mp3"])
+
+    def test_saying_no_to_the_mp3_uses_the_m4a_that_is_there(self):
+        first = self.mock.add_file("/My Music/Song.m4a", b"the older download")
+        r = self.run_cli("ask", self.song("Song.mp3"), stdin="\n1\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Not uploaded. Using what is already in pCloud.", r.stdout)
+        self.assertNotIn("again", r.stdout)
+        self.assertNotIn("uploadfile", self.mock.methods())
+        self.assertEqual(self.mock.playlist("Chill")["files"], [first])
+
+    def test_a_file_of_the_very_same_name_counts_before_one_of_another_kind(self):
+        # pCloud has the song as m4a and as an mp3 of another size: a new mp3 would be a second copy
+        self.mock.add_file("/My Music/Song.m4a", b"the older download")
+        self.mock.add_file("/My Music/Song.mp3", b"an mp3 of another size")
+        r = self.run_cli("ask", self.song("Song.mp3"), stdin="y\n\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("A song with this name is already in pCloud: /My Music/Song.mp3", r.stdout)
+        self.assertIn("Upload Song.mp3 again, as a second copy? [y/N]", r.stdout)
+        self.assertIn("done (in pCloud it is called Song (1).mp3)", r.stdout)
+
+    def test_several_songs_that_pcloud_has_as_another_kind_of_file(self):
+        self.mock.add_file("/My Music/One.m4a", b"1")
+        self.mock.add_file("/My Music/Two.m4a", b"2")
+        one, two = self.song("One.mp3"), self.song("Two.mp3")
+        r = self.run_cli("ask", one, two, stdin="y\n\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("\nUpload these 2 files as well? pCloud will then have both of each. [y/N] ", r.stdout)
+        self.assertEqual(sorted(self.mock.files_in("/My Music")), ["One.m4a", "One.mp3", "Two.m4a", "Two.mp3"])
+        # one of them is there as the same kind of file: that one would be a second copy, so the question says so
+        self.mock.add_file("/My Music/Three.m4a", b"3")
+        r = self.run_cli("ask", self.song("Three.mp3"), self.song("Two.mp3", b"another recording"), stdin="\n\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("\nUpload these 2 files again, as a second copy? [y/N] ", r.stdout)
+        self.assertIn("Not uploaded again. Using what is already in pCloud.", r.stdout)
 
     def test_a_new_file_and_a_second_copy_are_two_questions(self):
         # picked together: one song is new, the other has the name of a song in pCloud but is another file
@@ -1434,6 +1480,18 @@ class NameTests(unittest.TestCase):
         self.assertEqual(pcloud._song_key("Vol. 2"), pcloud.name_key("Vol. 2"))
 
 
+class TagReaderTests(unittest.TestCase):
+    """The fake pCloud reads an mp3's tag itself, to mark the file as pCloud would. It must not trip on a broken one."""
+
+    def test_a_tag_that_ends_too_soon_is_read_as_far_as_it_goes(self):
+        for version in (3, 4):  # the tag says that an extended header follows, and the file ends there
+            cut_short = b"ID3" + bytes([version]) + b"\x00\x40\x00\x00\x00\x05"
+            self.assertEqual(id3_frames(cut_short), (version, []))
+            self.assertIsNone(id3_picture(cut_short))
+            self.assertIsNone(id3_text(cut_short, "TIT2"))
+        self.assertEqual(id3_frames(b"ID3"), (None, []))
+
+
 def _tools_present():
     return shutil.which("yt-dlp") and shutil.which("ffmpeg") and shutil.which("bash")
 
@@ -1612,12 +1670,94 @@ class ShareScriptTests(ScriptBase):
         self.assertEqual(os.listdir(self.downloads), ["test_tone.m4a"])
         self.assertNotIn("AUDIO_FORMAT", r.stdout)
 
+    @unittest.skipIf(sys.platform == "darwin", "the README's sed line is written for Termux (GNU sed)")
+    def test_the_two_lines_in_the_readme_switch_to_m4a_and_back(self):
+        with open(os.path.join(YT2PCLOUD, "README.md"), encoding="utf-8") as f:
+            readme = f.read().splitlines()
+        to_m4a = [line for line in readme if 'AUDIO_FORMAT="m4a"' in line and ">>" in line]
+        to_mp3 = [line for line in readme if line.startswith("sed ") and "AUDIO_FORMAT" in line]
+        self.assertEqual((len(to_m4a), len(to_mp3)), (1, 1), (to_m4a, to_mp3))
+        # each line stands in a block of its own: pasted together, the second would undo the first
+        self.assertNotEqual(readme[readme.index(to_m4a[0]) + 1], to_mp3[0])
+        for ending in ("\n", ""):  # a settings file that was changed by hand may lack its last line break
+            with open(self.settings, "w") as f:
+                f.write(f'DOWNLOAD_DIR="{self.downloads}"\nYT2PCLOUD_HOME="{YT2PCLOUD}"{ending}')
+            for line, saved in ((to_m4a[0], "test_tone.m4a"), (to_m4a[0], "test_tone.m4a"),  # pasted twice
+                                (to_mp3[0], "test_tone.mp3")):
+                with self.subTest(ending=ending, line=line):
+                    subprocess.run(["bash", "-c", line], env=self.env, check=True, stdin=subprocess.DEVNULL)
+                    shutil.rmtree(self.downloads, ignore_errors=True)
+                    r = self.share("n\n\n")
+                    self.assertEqual(os.listdir(self.downloads), [saved])
+                    self.assertIn(f"Upload {saved} to pCloud", r.stdout)  # ... and pcloud.py is still found
+
     def test_a_format_nobody_knows_is_pointed_out_and_mp3_is_used(self):
         self.setting('AUDIO_FORMAT="flac"')
         r = self.share("n\n\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f'AUDIO_FORMAT in {self.settings} is "flac": only mp3 and m4a are known. Using mp3.', r.stdout)
         self.assertEqual(os.listdir(self.downloads), ["test_tone.mp3"])
+
+    def older_download(self, name):
+        """Five seconds of another tone, left in the download folder under the name the next download gets."""
+        os.makedirs(self.downloads, exist_ok=True)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=880:duration=5",
+                        os.path.join(self.downloads, name)], check=True, stdin=subprocess.DEVNULL)
+
+    def seconds(self, path):
+        told = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        return float(told.stdout)
+
+    def test_a_download_takes_the_place_of_an_older_file_of_the_same_name(self):
+        # Left to itself yt-dlp takes such a file for the song it was asked for and fetches nothing:
+        # the m4a of a download from before the change to mp3, or another video with the same title.
+        for old, new in (("test_tone.m4a", "test_tone.mp3"), ("test_tone.mp3", "test_tone.mp3"),
+                         ("test_tone.m4a", "test_tone.m4a")):
+            with self.subTest(old=old, new=new):
+                shutil.rmtree(self.downloads, ignore_errors=True)
+                self.older_download(old)
+                if new.endswith(".m4a"):
+                    self.setting('AUDIO_FORMAT="m4a"')
+                r = self.share("n\n\n")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(os.listdir(self.downloads), [new])
+                self.assertLess(self.seconds(os.path.join(self.downloads, new)), 3)  # the two seconds on the web
+                self.assertNotIn("one step went wrong", r.stdout)
+
+    def ffmpeg_without_mp3(self, leaves_a_piece):
+        """An ffmpeg that cannot write MP3, as some builds cannot; everything else goes to the real one."""
+        stub = os.path.join(self.tmp, "no-mp3")
+        os.makedirs(stub, exist_ok=True)
+        piece = ('        for last in "$@"; do :; done\n        printf broken > "${last#file:}"\n'
+                 f'        echo "${{last#file:}}" > "{stub}/piece"\n')
+        with open(os.path.join(stub, "ffmpeg"), "w") as f:
+            f.write('#!/bin/sh\nfor a in "$@"; do\n    if [ "$a" = libmp3lame ]; then\n'
+                    + (piece if leaves_a_piece else "")
+                    + "        echo \"Unknown encoder 'libmp3lame'\" >&2\n        exit 1\n    fi\ndone\n"
+                    + f'exec "{shutil.which("ffmpeg")}" "$@"\n')
+        os.chmod(os.path.join(stub, "ffmpeg"), 0o755)
+        if stub not in self.env["PATH"].split(os.pathsep):
+            self.env["PATH"] = stub + os.pathsep + self.env["PATH"]
+
+    def test_a_song_that_cannot_be_made_an_mp3_is_kept_as_it_came_and_said_so(self):
+        self.page_with_cover("cover.webp")
+        for leaves_a_piece in (False, True):  # ... of the mp3 it could not finish
+            with self.subTest(leaves_a_piece=leaves_a_piece):
+                shutil.rmtree(self.downloads, ignore_errors=True)
+                self.ffmpeg_without_mp3(leaves_a_piece)
+                r = self.share("n\n\n")
+                song = self.downloaded_song(r, ".m4a")  # ... and no piece of an mp3 beside it
+                if leaves_a_piece:  # it was there: the stand-in wrote down where it put it
+                    with open(os.path.join(self.tmp, "no-mp3", "piece")) as f:
+                        self.assertEqual(f.read().strip(), song[:-len(".m4a")] + ".mp3")
+                self.assertIn("ERROR: audio conversion failed", r.stdout + r.stderr)
+                self.assertIn("The sound was saved, but one step went wrong", r.stdout)
+                self.assertIn("It could not be turned into an MP3, so the song is kept the way it came (m4a).\n"
+                              "pCloud may show no small picture for it.", r.stdout)
+                self.assertNotIn("Most often that is the cover picture", r.stdout)
+                self.assertEqual(cover_of(song)[0], "JPEG")  # the steps after the failed one were still done
+                self.assertIn(f"Upload {os.path.basename(song)} to pCloud", r.stdout)
 
     def test_a_cover_that_is_already_a_jpeg_is_kept(self):
         self.page_with_cover("cover.jpg")
