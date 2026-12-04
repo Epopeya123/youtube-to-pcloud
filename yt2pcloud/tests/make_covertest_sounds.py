@@ -92,9 +92,10 @@ def main():
 
     os.makedirs(OUT, exist_ok=True)
     share_script()
-    # the same file with its tag written as ID3 version 2.4 (ffmpeg's own choice when it is not told)
+    # the same file with its tag written as ID3 version 2.4 (ffmpeg's own choice when it is not told), and
+    # nothing else changed: -write_id3v1 keeps the old kind of tag at the end of the file, which a download has
     run(["ffmpeg", "-loglevel", "error", "-y", "-i", only_file(), "-map", "0", "-c", "copy", "-id3v2_version", "4",
-         "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)",
+         "-write_id3v1", "1", "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)",
          os.path.join(OUT, "test2-mp3-jpeg-id3v24.mp3")])
     keep("test1-mp3-jpeg.mp3")
     yt_dlp("song-png.html", *MP3, "--embed-thumbnail")

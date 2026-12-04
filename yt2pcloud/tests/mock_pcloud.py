@@ -41,7 +41,10 @@ v2.3 tags only", and whether an m4a with a JPEG cover gets the mark is not known
 newest m4a carry a PNG; what the other 38 carry was not looked at).
 
 thumb_rule lets a test put another rule in its place, slow_thumbs keeps the marks out
-of the first listings, and unmakeable makes getthumblink refuse a file that has the mark.
+of the first listings (for every upload, or file by file), and unmakeable makes
+getthumblink refuse a file that has the mark. Whether the real server ever sets a mark
+some time after the upload is not known: its docs show the mark in the answer to
+uploadfile. While a mark is kept out here, getthumblink makes the picture all the same.
 
 Removing (deletefile, deletefolder) follows docs.pcloud.com and was never measured: both
 answer with the metadata of what was removed, "isdeleted" set; a folder that still holds
@@ -53,7 +56,9 @@ password and no code ever travels there.
 
 garble is for answers that no real server has given: a test puts a function there that
 bends an answer out of shape (a number sent as text, a field of the wrong kind) to check
-that the script ends with a plain message, or carries on, instead of crashing.
+that the script ends with a plain message, or carries on, instead of crashing. When it
+returns NO_ANSWER the connection is closed without a word, after the fake has done what
+was asked: an upload that arrived although its answer was lost.
 
 Keep it matching the real server.
 """
@@ -73,6 +78,7 @@ PASSWORD = "correct horse"
 TFA_CODE = "123456"
 
 AUDIO = (".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav")
+NO_ANSWER = object()  # what a garble function returns to have the connection closed without an answer
 
 
 def id3_frames(data):
@@ -149,10 +155,10 @@ class MockPCloud:
         self.marks_current = True  # listtokens marks the login that is asking, as pCloud's website expects
         self.garble = None  # tests of malformed answers: a function (method, answer) -> the answer to send
         self.thumb_rule = None  # a function (name, data) -> bool instead of the rule read from the owner's numbers
-        self.slow_thumbs = 0  # this many listings pass before an upload's picture mark shows
+        self.slow_thumbs = 0  # this many listings pass before an upload's picture mark shows; or {name: that many}
         self.unmakeable = set()  # names of files that have the mark, but getthumblink refuses with 1014
         self.upload_error = None  # (how many uploads go through first, the error number of the next one)
-        self.delete_error = None  # e.g. 5000: nothing can be removed
+        self.delete_error = None  # e.g. 5000: nothing can be removed; {"deletefolder": 5000}: no folder can
         self.removed = []  # the names of the files that were removed (they would be in pCloud's Trash)
         self.trusted_devices = set()
         self.digests = set()
@@ -228,15 +234,21 @@ class MockPCloud:
                 pass
 
             def _reply(self, data):
-                if data is None:  # the real server: "404 Not Found" for a method it does not have
-                    self.send_error(404)
+                if data is NO_ANSWER:
+                    self.close_connection = True
                     return
-                body = json.dumps(data).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    if data is None:  # the real server: "404 Not Found" for a method it does not have
+                        self.send_error(404)
+                        return
+                    body = json.dumps(data).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # the script hung up before the answer came (a test stopped it)
 
             def do_GET(self):
                 url = urllib.parse.urlsplit(self.path)
@@ -275,6 +287,9 @@ class MockPCloud:
     def _new_id(self):
         self.next_id += 1
         return self.next_id
+
+    def _delete_error(self, method):
+        return self.delete_error.get(method) if isinstance(self.delete_error, dict) else self.delete_error
 
     def _issue_token(self, p):
         token, now = secrets.token_hex(16), int(time.time())
@@ -436,8 +451,8 @@ class MockPCloud:
             match = self.files.get(int(p.get("fileid", 0)))
             if not match:
                 return {"result": 2009, "error": "File not found."}
-            if self.delete_error:
-                return {"result": self.delete_error, "error": "Internal error. Try again later."}
+            if self._delete_error(method):
+                return {"result": self._delete_error(method), "error": "Internal error. Try again later."}
             del self.files[match["id"]]
             self.removed.append(match["name"])
             return {"result": 0, "metadata": {"fileid": match["id"], "name": match["name"], "size": match["size"],
@@ -450,8 +465,8 @@ class MockPCloud:
                 return {"result": 2007, "error": "Cannot delete the root folder."}
             if self.files_in(path) or any(q.startswith(path + "/") for q in self.folders):
                 return {"result": 2006, "error": "Folder is not empty."}
-            if self.delete_error:
-                return {"result": self.delete_error, "error": "Internal error. Try again later."}
+            if self._delete_error(method):
+                return {"result": self._delete_error(method), "error": "Internal error. Try again later."}
             folderid = self.folders.pop(path)
             return {"result": 0, "metadata": {"folderid": folderid, "name": path.rsplit("/", 1)[-1],
                                               "isfolder": True, "isdeleted": True}}
@@ -503,12 +518,12 @@ class MockPCloud:
                         if (words := id3_text(data, frame))}
             if self.thumb_rule:
                 thumb = bool(self.thumb_rule(name, data))
+            late = self.slow_thumbs.get(name, 0) if isinstance(self.slow_thumbs, dict) else self.slow_thumbs
             self.files[fileid] = {"id": fileid, "name": name, "size": len(data), "folderid": folderid,
                                   "data": data, "mtime": p.get("mtime"), "nopartial": p.get("nopartial"),
-                                  "created": int(time.time()), "thumb": thumb, "tags": tags,
-                                  "late": self.slow_thumbs}
+                                  "created": int(time.time()), "thumb": thumb, "tags": tags, "late": late}
             meta = {"fileid": fileid, "name": name, "size": len(data), "parentfolderid": folderid,
-                    "thumb": thumb and not self.slow_thumbs}
+                    "thumb": thumb and not late}
             return {"result": 0, "fileids": [fileid], "metadata": [meta]}
         if method == "collection_list":
             cols = [{k: v for k, v in c.items() if k != "files"} | {"items": len(c["files"])}
