@@ -33,7 +33,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "2026.12.05"  # shown by "check", so it is clear which copy of the script a phone runs
+VERSION = "2026.12.05.2"  # shown by "check", so it is clear which copy of the script a phone runs
 
 CONFIG_FILE = os.environ.get("YT2PCLOUD_CONFIG") or os.path.join(
     os.path.expanduser("~"), ".config", "yt2pcloud", "pcloud.json"
@@ -88,11 +88,11 @@ COVER_TEST_FOLDER = "/yt2pcloud cover test"
 COVER_TEST_WAITS = (4, 6, 10)  # seconds between the four looks at the marks pCloud gave the test sounds
 COVER_TEST_RETRY_WAIT = 5  # seconds before getthumblink is asked once more, after an error not about the picture
 COVER_TESTS = (  # cmd_covertest speaks of the first and the fifth: keep their places
-    ("test1-mp3-jpeg.mp3", "mp3, JPEG cover (a download by default)"),
+    ("test1-mp3-jpeg.mp3", 'mp3, JPEG cover (a download with AUDIO_FORMAT="mp3")'),
     ("test2-mp3-jpeg-id3v24.mp3", "mp3, JPEG cover, tag in ID3 version 2.4"),
     ("test3-mp3-png.mp3", "mp3, PNG cover"),
     ("test4-mp3-no-cover.mp3", "mp3, no cover"),
-    ("test5-m4a-jpeg.m4a", 'm4a, JPEG cover (a download with AUDIO_FORMAT="m4a")'),
+    ("test5-m4a-jpeg.m4a", "m4a, JPEG cover (a download by default)"),
     ("test6-m4a-png.m4a", "m4a, PNG cover (downloads until 3 Dec 2026)"),
     ("test7-opus-jpeg.opus", "opus, JPEG cover"),
 )
@@ -1376,7 +1376,7 @@ def cmd_covertest(cloud):
                     (False, True): "pCloud does not mark it as having a small picture, yet gave a link to one "
                                    "when asked.",
                     (True, False): "pCloud marks it as having a small picture, but could not make one."}
-        states, sentences, reasons = [], [], {}
+        sentences, reasons = [], {}
         for (_, what), sent, item, last in zip(COVER_TESTS, uploaded, listed, last_seen):
             shown = sent if last is None else last  # in no list at all: as pCloud answered the upload
             marked, made = bool(shown.get("thumb")), None  # made stays None when the test cannot tell
@@ -1403,7 +1403,6 @@ def cmd_covertest(cloud):
                 sentence = (verdicts[marked, made] if made is not None
                             else f"asking pCloud about its small picture failed (code {error.result}), so the "
                                  f"test cannot tell. {again}")
-            states.append(None if made is None else (marked, made))
             sentences.append(sentence)
             read = shown.get("title") or shown.get("artist") or shown.get("album")
             print(f"  {'picture   ' if marked else 'no picture'}  {'title   ' if read else 'no title'}  {what}{note}")
@@ -1419,12 +1418,8 @@ def cmd_covertest(cloud):
         # Only a sound that is in both of the last two lists can show whether its mark changed.
         if any(a is not None and b is not None and a != b for a, b in zip(marks(before), marks(listed))):
             print("The marks were still changing at the end, so the lines above may not be pCloud's last word.")
-        print(f"The first line is the kind of file a download is by default (MP3): {sentences[0]}")
-        if states[4] is None:
-            print(f"The fifth line is the m4a with a JPEG cover: {sentences[4]}")
-        elif states[4] == (True, True):
-            print("It has one for the m4a with a JPEG cover too, so MP3 may not be needed." if states[0] == (True, True)
-                  else "pCloud does have one for the m4a with a JPEG cover (the fifth line).")
+        print(f"The fifth line is the kind of file a download is by default (m4a, JPEG cover): {sentences[4]}")
+        print(f'The first line is an MP3 as AUDIO_FORMAT="mp3" makes it: {sentences[0]}')
     except (KeyError, IndexError, TypeError, AttributeError) as e:
         raise PCloudError(0, "pCloud answered in a way this test does not expect "
                              f"({type(e).__name__}: {e}). Copy this line to Claude.") from None

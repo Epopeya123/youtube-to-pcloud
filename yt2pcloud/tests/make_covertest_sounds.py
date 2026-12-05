@@ -91,7 +91,7 @@ def main():
              f"{base}/{page}"])
 
     os.makedirs(OUT, exist_ok=True)
-    share_script()
+    share_script('AUDIO_FORMAT="mp3"')
     # the same file with its tag written as ID3 version 2.4 (ffmpeg's own choice when it is not told), and
     # nothing else changed: -write_id3v1 keeps the old kind of tag at the end of the file, which a download has
     run(["ffmpeg", "-loglevel", "error", "-y", "-i", only_file(), "-map", "0", "-c", "copy", "-id3v2_version", "4",
@@ -102,7 +102,7 @@ def main():
     keep("test3-mp3-png.mp3")
     yt_dlp("song-bare.html", *MP3)
     keep("test4-mp3-no-cover.mp3")
-    share_script('AUDIO_FORMAT="m4a"')
+    share_script()  # the default
     keep("test5-m4a-jpeg.m4a")
     yt_dlp("song.html", "-x", "--audio-format", "m4a", "--embed-thumbnail")  # the options until 3 Dec 2026
     keep("test6-m4a-png.m4a")
