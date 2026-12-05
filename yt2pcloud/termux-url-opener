@@ -39,15 +39,19 @@ saved="$(mktemp)"
 # there is replaced only by a complete new download of the very same name, a download that
 # fails costs nothing that was there before, and whatever yt-dlp leaves behind when a step
 # fails goes with the work folder.
+# Without a work folder nothing is downloaded: straight into the download folder, yt-dlp would take
+# an older file of the song's name for the download, or, told to overwrite, remove that file before
+# the download starts, so that a download that then failed would cost the song that was there.
 # A work folder left by a download that was killed half-way is cleared a day later.
 find "$DOWNLOAD_DIR/" -maxdepth 1 -type d -name '.yt2pcloud-work.*' -mtime +0 \
     -exec rm -rf -- {} + 2> /dev/null
 work="$(mktemp -d "$DOWNLOAD_DIR/.yt2pcloud-work.XXXXXX" 2> /dev/null)"
 if [ -z "$work" ] || [ ! -d "$work" ]; then
-    # The way it was before: straight into the folder (--force-overwrites then makes yt-dlp
-    # remove an older file of that name before it starts, and leftovers stay beside the song).
-    echo "No work folder could be made in $DOWNLOAD_DIR: downloading straight into it."
-    work="$DOWNLOAD_DIR"
+    rm -f -- "$saved"
+    echo
+    echo "Nothing was downloaded: no folder could be made in $DOWNLOAD_DIR."
+    echo "Is the phone's storage full? If not, type  termux-setup-storage  and allow Termux access to your files."
+    finish
 fi
 clear_work() {
     # only ever a folder that this script made
@@ -59,8 +63,8 @@ trap clear_work EXIT
 # MP3, because pCloud made the small pictures of its song lists only for MP3 files: on the
 # owner's account, 4 December 2026, 84 of 212 mp3 files had one and none of 48 m4a, 12 opus
 # and 1 wav. YouTube has no MP3, so the sound (bestaudio[ext=m4a], YouTube's own AAC) is
-# converted: some seconds per song, and a file about twice the size. --audio-quality 0 is the
-# best MP3 quality, so that the conversion costs as little of the sound as it can.
+# converted: some seconds per song, and a file up to about twice the size. --audio-quality 0
+# is the best MP3 quality, so that the conversion costs as little of the sound as it can.
 # The tag is ID3 version 2.3, the only one pCloud's help page says it reads. yt-dlp writes
 # that version when it puts the cover in; the Metadata line keeps it for a song whose cover
 # could not be put in.
@@ -83,8 +87,10 @@ esac
 # and is the picture format music apps read most reliably.
 # --ignore-errors: a step after the download that fails (a cover picture that cannot be
 # read, say) must not cost the song itself.
-# --force-overwrites: a download is a download, never a file that was already there. In the
-# work folder there is nothing to take; it matters when no work folder could be made.
+# --force-overwrites: in the work folder, new for each share, the only file of the song's name
+# it can meet is one this share made: a shared playlist with two videos of the same title. The
+# later one then takes its place whole; without it, yt-dlp would keep the first one's sound and
+# write the later one's title and cover into it.
 yt-dlp --js-runtimes node --no-playlist --ignore-errors --force-overwrites \
     -f "bestaudio[ext=m4a]/bestaudio/best" "${sound[@]}" \
     --embed-thumbnail --convert-thumbnails jpg --ppa "ThumbnailsConvertor+ffmpeg_o:-q:v 3" \
@@ -98,46 +104,44 @@ files=()
 stuck=() # the places in files of the songs that could not be moved out of the work folder
 while IFS= read -r line; do
     [ -f "$line" ] || continue
-    if [ "$work" != "$DOWNLOAD_DIR" ]; then
-        # Out of the work folder: an older file of the very same name makes way for it. After each
-        # move, whether the song really left the work folder is looked at, because not every mv
-        # says so (an older mv -n ends without an error when it leaves the file where it is).
-        name="${line##*/}"
-        if mv -f -- "$line" "$DOWNLOAD_DIR/" 2> /dev/null && [ ! -e "$line" ]; then
-            line="$DOWNLOAD_DIR/$name"
-        else
-            # Something that cannot make way has its name (a folder, say). The song may then take
-            # "<title> (new).<ext>", "(new 2)" ... "(new 9)". First, a file under one of those names
-            # that is this very song, to the last byte, is taken for the song, and the new download
-            # is removed: otherwise the same video shared again is saved under the next name and sent
-            # to pCloud a second time. A cmp that is missing or fails means "not the same". Else the
-            # song gets the first of those names that nothing has, not even a link that leads
-            # nowhere, and it never takes the place of anything: -n covers a name that turns up
-            # meanwhile.
-            from="$line"
-            news=()
-            for n in "" " 2" " 3" " 4" " 5" " 6" " 7" " 8" " 9"; do
-                news+=("$DOWNLOAD_DIR/${name%.*} (new$n).${name##*.}")
-            done
+    # Out of the work folder: an older file of the very same name makes way for it. After each
+    # move, whether the song really left the work folder is looked at, because not every mv
+    # says so (an older mv -n ends without an error when it leaves the file where it is).
+    name="${line##*/}"
+    if mv -f -- "$line" "$DOWNLOAD_DIR/" 2> /dev/null && [ ! -e "$line" ]; then
+        line="$DOWNLOAD_DIR/$name"
+    else
+        # Something that cannot make way has its name (a folder, say). The song may then take
+        # "<title> (new).<ext>", "(new 2)" ... "(new 9)". First, a file under one of those names
+        # that is this very song, to the last byte, is taken for the song, and the new download
+        # is removed: otherwise the same video shared again is saved under the next name and sent
+        # to pCloud a second time. A cmp that is missing or fails means "not the same". Else the
+        # song gets the first of those names that nothing has, not even a link that leads
+        # nowhere, and it never takes the place of anything: -n covers a name that turns up
+        # meanwhile.
+        from="$line"
+        news=()
+        for n in "" " 2" " 3" " 4" " 5" " 6" " 7" " 8" " 9"; do
+            news+=("$DOWNLOAD_DIR/${name%.*} (new$n).${name##*.}")
+        done
+        for other in "${news[@]}"; do
+            if [ -f "$other" ] && [ ! -L "$other" ] && cmp -s -- "$from" "$other" 2> /dev/null; then
+                rm -f -- "$from"
+                line="$other"
+                break
+            fi
+        done
+        if [ "$line" = "$from" ]; then
             for other in "${news[@]}"; do
-                if [ -f "$other" ] && [ ! -L "$other" ] && cmp -s -- "$from" "$other" 2> /dev/null; then
-                    rm -f -- "$from"
+                if [ -e "$other" ] || [ -L "$other" ]; then continue; fi
+                mv -nT -- "$from" "$other" 2> /dev/null
+                if [ ! -e "$from" ]; then
                     line="$other"
                     break
                 fi
             done
-            if [ "$line" = "$from" ]; then
-                for other in "${news[@]}"; do
-                    if [ -e "$other" ] || [ -L "$other" ]; then continue; fi
-                    mv -nT -- "$from" "$other" 2> /dev/null
-                    if [ ! -e "$from" ]; then
-                        line="$other"
-                        break
-                    fi
-                done
-            fi
-            if [ "$line" = "$from" ]; then stuck+=("${#files[@]}"); fi
         fi
+        if [ "$line" = "$from" ]; then stuck+=("${#files[@]}"); fi
     fi
     files+=("$line")
 done < "$saved"
