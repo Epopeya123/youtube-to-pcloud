@@ -199,18 +199,19 @@ On a computer, Claude can do what the share script does ("add this video to my C
    python youtube-to-pcloud/yt2pcloud/pcloud.py check
    ```
 
-Then a video goes to pCloud like this, with the same yt-dlp options as the phone (`--force-overwrites`: a file
-of the same name that is already in the folder is replaced, where yt-dlp would otherwise take it for the song
-it was asked for and download nothing):
+Then a video goes to pCloud like this, with the phone's options for the sound and the cover. The download goes
+into a new, empty folder: in a folder that already has a file of the same name, yt-dlp would take that file for
+the song and download nothing.
 
 ```bash
 python youtube-to-pcloud/yt2pcloud/pcloud.py seen "URL"     # optional: is it in pCloud already?
-yt-dlp --js-runtimes node --no-playlist --ignore-errors --force-overwrites \
+dir="$(mktemp -d)"
+yt-dlp --js-runtimes node --no-playlist --ignore-errors \
     -f "bestaudio[ext=m4a]/bestaudio/best" \
     -x --audio-format mp3 --audio-quality 0 --ppa "Metadata+ffmpeg_o:-id3v2_version 3" \
     --embed-thumbnail --convert-thumbnails jpg --ppa "ThumbnailsConvertor+ffmpeg_o:-q:v 3" \
-    --add-metadata -o "%(title)s.%(ext)s" "URL"
-python youtube-to-pcloud/yt2pcloud/pcloud.py send "Title.mp3" -p "Chill"
+    --add-metadata -o "$dir/%(title)s.%(ext)s" "URL"
+python youtube-to-pcloud/yt2pcloud/pcloud.py send "$dir"/*.mp3 -p "Chill"
 ```
 
 The computer route has not been tried end to end yet; the phone route has.

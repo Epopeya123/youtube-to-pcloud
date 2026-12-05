@@ -2260,6 +2260,133 @@ class ShareScriptTests(ScriptBase):
         self.assertEqual(os.listdir(os.path.join(self.downloads, "test_tone.mp3")), ["something of mine"])
         self.assertEqual(list(self.mock.files_in("/My Music")), ["test_tone (new).mp3"])
 
+    def assertUploaded(self, path):
+        """pCloud got this very file, under its own name: the path handed to the upload was the right one."""
+        stored = self.mock.files_in("/My Music").get(os.path.basename(path))
+        self.assertIsNotNone(stored, list(self.mock.files_in("/My Music")))
+        with open(path, "rb") as f:
+            self.assertEqual(stored["data"], f.read())
+
+    def test_a_file_of_yours_with_the_name_the_song_would_take_instead_is_never_replaced(self):
+        # A folder has the song's name, so the song is saved as "test_tone (new).mp3", unless that name is
+        # taken too: by a file of his, or even by a link that leads nowhere.
+        for link, his, new in ((None, "test_tone (new).mp3", "test_tone (new 2).mp3"),
+                               ("test_tone (new).mp3", "test_tone (new 2).mp3", "test_tone (new 3).mp3")):
+            with self.subTest(his=his, link=link):
+                shutil.rmtree(self.downloads, ignore_errors=True)
+                os.makedirs(os.path.join(self.downloads, "test_tone.mp3"))
+                self.older_download(his)
+                if link:
+                    os.symlink("nowhere", os.path.join(self.downloads, link))
+                r = self.share("y\n\n\n")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(sorted(os.listdir(self.downloads)),
+                                 sorted(name for name in ("test_tone.mp3", his, link, new) if name))
+                self.assertGreater(self.seconds(os.path.join(self.downloads, his)), 4)  # his file, as it was
+                if link:
+                    self.assertEqual(os.readlink(os.path.join(self.downloads, link)), "nowhere")
+                song = os.path.join(self.downloads, new)
+                self.assertLess(self.seconds(song), 3)  # the two seconds on the web
+                self.assertIn(f"\nSaved: {new}\n", r.stdout)
+                self.assertUploaded(song)
+
+    def stub_mv(self, body):
+        """An mv of the test's own, found before the real one; the script's other commands are the real ones."""
+        stub = os.path.join(self.tmp, "stub-mv")
+        os.makedirs(stub)
+        with open(os.path.join(stub, "mv"), "w") as f:
+            f.write("#!/bin/sh\n" + body)
+        os.chmod(os.path.join(stub, "mv"), 0o755)
+        self.env["PATH"] = stub + os.pathsep + self.env["PATH"]
+
+    def test_a_file_of_yours_that_takes_that_name_just_before_the_move_is_not_replaced_either(self):
+        # The name was free when it was looked at, and a file of his has it by the time the song is moved.
+        os.makedirs(os.path.join(self.downloads, "test_tone.mp3"))
+        his = os.path.join(self.downloads, "test_tone (new).mp3")
+        self.stub_mv('for last in "$@"; do :; done\n'
+                     f'[ "$last" = "{his}" ] && [ ! -e "$last" ] && printf mine > "$last"\n'
+                     f'exec "{shutil.which("mv")}" "$@"\n')
+        r = self.share("y\n\n\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(os.listdir(self.downloads)),
+                         ["test_tone (new 2).mp3", "test_tone (new).mp3", "test_tone.mp3"])
+        with open(his, "rb") as f:
+            self.assertEqual(f.read(), b"mine")
+        song = os.path.join(self.downloads, "test_tone (new 2).mp3")
+        self.assertLess(self.seconds(song), 3)
+        self.assertIn("\nSaved: test_tone (new 2).mp3\n", r.stdout)
+        self.assertUploaded(song)
+
+    def kept_song(self, r):
+        """The song in the one "yt2pcloud kept ..." folder, once the screen and the upload were checked."""
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        kept = [name for name in os.listdir(self.downloads) if name.startswith("yt2pcloud kept ")]
+        self.assertEqual(len(kept), 1, os.listdir(self.downloads))
+        self.assertRegex(kept[0], r"^yt2pcloud kept [A-Za-z0-9]{6}$")  # the random part of the work folder's name
+        self.assertEqual(os.listdir(os.path.join(self.downloads, kept[0])), ["test_tone.mp3"])
+        self.assertEqual([name for name in os.listdir(self.downloads) if name.startswith(".yt2pcloud-work.")], [])
+        song = os.path.join(self.downloads, kept[0], "test_tone.mp3")
+        self.assertLess(self.seconds(song), 3)
+        self.assertIn(f"\nSaved: {kept[0]}/test_tone.mp3\n"
+                      f"It could not be moved into {self.downloads} itself, "
+                      "so it is kept in a folder of its own there.\n", r.stdout)
+        self.assertUploaded(song)
+        return song
+
+    def test_a_song_that_finds_every_name_taken_is_kept_where_the_clean_up_leaves_it_alone(self):
+        taken = ["test_tone.mp3", "test_tone (new).mp3", *(f"test_tone (new {n}).mp3" for n in range(2, 10))]
+        for name in taken:
+            os.makedirs(os.path.join(self.downloads, name))
+        song = self.kept_song(self.share("y\n\n\n"))
+        kept = os.path.dirname(song)
+        self.assertEqual(sorted(os.listdir(self.downloads)), sorted([*taken, os.path.basename(kept)]))
+        for name in taken:
+            self.assertEqual(os.listdir(os.path.join(self.downloads, name)), [])
+        # Two days later, the next share clears away the work folder of a download that was killed, not this one.
+        with open(song, "rb") as f:
+            sound = f.read()
+        killed = os.path.join(self.downloads, ".yt2pcloud-work.killed")
+        os.makedirs(killed)
+        two_days_ago = time.time() - 2 * 86400
+        for folder in (kept, killed):
+            os.utime(folder, (two_days_ago, two_days_ago))
+        for name in taken:
+            os.rmdir(os.path.join(self.downloads, name))
+        r = self.share("\n\n\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(os.listdir(self.downloads)), sorted(["test_tone.mp3", os.path.basename(kept)]))
+        with open(song, "rb") as f:
+            self.assertEqual(f.read(), sound)
+
+    def test_a_song_that_mv_will_not_move_is_kept_in_a_folder_of_its_own(self):
+        # mv refuses the song (a file) wherever it is to go, and still renames folders
+        self.stub_mv(f'for a in "$@"; do [ -f "$a" ] && exit 1; done\nexec "{shutil.which("mv")}" "$@"\n')
+        song = self.kept_song(self.share("y\n\n\n"))
+        self.assertEqual(os.listdir(self.downloads), [os.path.basename(os.path.dirname(song))])
+
+    def assertStillInTheHiddenFolder(self, r):
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        work = os.listdir(self.downloads)
+        self.assertEqual(len(work), 1, work)
+        self.assertTrue(work[0].startswith(".yt2pcloud-work."), work)
+        song = os.path.join(self.downloads, work[0], "test_tone.mp3")
+        self.assertLess(self.seconds(song), 3)  # still there once the script has ended
+        self.assertIn(f"\nSaved: {work[0]}/test_tone.mp3\n"
+                      "It could not be moved out of the hidden folder it was downloaded into.\n"
+                      "A download a day or more from now clears that folder away.\n"
+                      f"To keep it on the phone, move it out of there: {song}\n", r.stdout)
+        self.assertUploaded(song)
+
+    def test_a_song_that_cannot_leave_the_hidden_work_folder_is_said_to_be_there_with_its_full_path(self):
+        self.stub_mv("exit 1\n")  # nothing can be moved at all, not even the folder
+        self.assertStillInTheHiddenFolder(self.share("y\n\n\n"))
+
+    def test_an_mv_that_moves_nothing_without_a_word_does_not_cost_the_song(self):
+        # An older mv -n ends without an error when it leaves a file where it is. Taken at its word, it would
+        # have the song counted as moved, and the work folder cleared away with the song in it.
+        self.stub_mv("exit 0\n")
+        self.assertStillInTheHiddenFolder(self.share("y\n\n\n"))
+
     def test_without_a_work_folder_the_download_goes_straight_into_the_folder(self):
         stub = os.path.join(self.tmp, "no-mktemp-d")
         os.makedirs(stub)
