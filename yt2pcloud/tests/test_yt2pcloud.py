@@ -3048,6 +3048,31 @@ class ShareScriptTests(ScriptBase):
         self.assertEqual(os.listdir(self.env["TMPDIR"]), [])
         self.assertNotIn("uploadfile", self.mock.methods())
 
+    def test_two_videos_of_one_title_in_a_shared_playlist_are_never_mixed_into_one_song(self):
+        # The second one has the first one's file name in the work folder. Told not to overwrite, yt-dlp keeps
+        # the first one's sound and writes the second one's title and cover into it: a song that is neither.
+        media, base = os.path.join(self.tmp, "www"), self.url.rsplit("/", 1)[0]
+        subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+                        "sine=frequency=880:duration=5", "-c:a", "aac", os.path.join(media, "longer_tone.m4a")],
+                       check=True, stdin=subprocess.DEVNULL)
+        items = "".join(f"<item><title>Same Song</title><description>{words}</description><guid>{guid}</guid>"
+                        f'<enclosure url="{base}/{sound}" type="audio/mp4"/></item>'
+                        for words, guid, sound in (("first video", "a", "test_tone.m4a"),
+                                                   ("second video", "b", "longer_tone.m4a")))
+        with open(os.path.join(media, "feed.xml"), "w") as f:
+            f.write(f'<?xml version="1.0"?><rss version="2.0"><channel><title>Two of one title</title>{items}'
+                    "</channel></rss>")
+        self.url = f"{base}/feed.xml"
+        r = self.share("n\n\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("Saved: "), 1, r.stdout)
+        self.assertEqual(os.listdir(self.downloads), ["Same Song.mp3"])
+        song = os.path.join(self.downloads, "Same Song.mp3")
+        told = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=description", "-of",
+                               "csv=p=0", song], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        # the sound and the words of one and the same video: the later one, whole
+        self.assertEqual((round(self.seconds(song)), told.stdout.strip()), (5, "second video"))
+
     def test_a_download_that_is_stopped_half_way_leaves_no_work_folder(self):
         self.url = self.url.replace("test_tone", "stalled_tone")
         for stop in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):  # Ctrl+C; Termux closed; the session ended

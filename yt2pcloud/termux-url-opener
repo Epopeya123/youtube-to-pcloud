@@ -87,7 +87,11 @@ esac
 # and is the picture format music apps read most reliably.
 # --ignore-errors: a step after the download that fails (a cover picture that cannot be
 # read, say) must not cost the song itself.
-yt-dlp --js-runtimes node --no-playlist --ignore-errors \
+# --force-overwrites: in the work folder, new for each share, the only file of the song's name
+# it can meet is one this share made: a shared playlist with two videos of the same title. The
+# later one then takes its place whole; without it, yt-dlp would keep the first one's sound and
+# write the later one's title and cover into it.
+yt-dlp --js-runtimes node --no-playlist --ignore-errors --force-overwrites \
     -f "bestaudio[ext=m4a]/bestaudio/best" "${sound[@]}" \
     --embed-thumbnail --convert-thumbnails jpg --ppa "ThumbnailsConvertor+ffmpeg_o:-q:v 3" \
     --add-metadata \
