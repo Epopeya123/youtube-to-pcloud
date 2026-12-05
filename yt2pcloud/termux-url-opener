@@ -9,6 +9,12 @@ AUDIO_FORMAT="mp3"
 SETTINGS="$HOME/.config/yt2pcloud/settings.sh"
 # shellcheck source=/dev/null
 [ -f "$SETTINGS" ] && . "$SETTINGS"
+# A folder written with a slash at its end ("/sdcard/Music/") is the same folder, written without it:
+# yt-dlp gives the path of a song with a single slash after the folder's name, and the script looks
+# for the folder's name at the start of that path. A folder of only slashes stays "/".
+while [ "$DOWNLOAD_DIR" != / ] && [ "${DOWNLOAD_DIR%/}" != "$DOWNLOAD_DIR" ]; do
+    DOWNLOAD_DIR="${DOWNLOAD_DIR%/}"
+done
 
 finish() {
     echo
@@ -89,29 +95,101 @@ yt-dlp --js-runtimes node --no-playlist --ignore-errors --force-overwrites \
 status=$?
 
 files=()
+stuck=() # the places in files of the songs that could not be moved out of the work folder
 while IFS= read -r line; do
     [ -f "$line" ] || continue
     if [ "$work" != "$DOWNLOAD_DIR" ]; then
-        # out of the work folder: an older file of the very same name makes way for it
+        # Out of the work folder: an older file of the very same name makes way for it. After each
+        # move, whether the song really left the work folder is looked at, because not every mv
+        # says so (an older mv -n ends without an error when it leaves the file where it is).
         name="${line##*/}"
-        other="${name%.*} (new).${name##*.}"
-        if mv -f -- "$line" "$DOWNLOAD_DIR/" 2> /dev/null; then
+        if mv -f -- "$line" "$DOWNLOAD_DIR/" 2> /dev/null && [ ! -e "$line" ]; then
             line="$DOWNLOAD_DIR/$name"
-        elif mv -fT -- "$line" "$DOWNLOAD_DIR/$other" 2> /dev/null; then
-            # something that cannot make way has its name (a folder, say)
-            line="$DOWNLOAD_DIR/$other"
         else
-            echo "It could not be moved into $DOWNLOAD_DIR and stays where it is for a day: $line"
-            work="" # so that its folder is not cleared away now
+            # Something that cannot make way has its name (a folder, say). The song may then take
+            # "<title> (new).<ext>", "(new 2)" ... "(new 9)". First, a file under one of those names
+            # that is this very song, to the last byte, is taken for the song, and the new download
+            # is removed: otherwise the same video shared again is saved under the next name and sent
+            # to pCloud a second time. A cmp that is missing or fails means "not the same". Else the
+            # song gets the first of those names that nothing has, not even a link that leads
+            # nowhere, and it never takes the place of anything: -n covers a name that turns up
+            # meanwhile.
+            from="$line"
+            news=()
+            for n in "" " 2" " 3" " 4" " 5" " 6" " 7" " 8" " 9"; do
+                news+=("$DOWNLOAD_DIR/${name%.*} (new$n).${name##*.}")
+            done
+            for other in "${news[@]}"; do
+                if [ -f "$other" ] && [ ! -L "$other" ] && cmp -s -- "$from" "$other" 2> /dev/null; then
+                    rm -f -- "$from"
+                    line="$other"
+                    break
+                fi
+            done
+            if [ "$line" = "$from" ]; then
+                for other in "${news[@]}"; do
+                    if [ -e "$other" ] || [ -L "$other" ]; then continue; fi
+                    mv -nT -- "$from" "$other" 2> /dev/null
+                    if [ ! -e "$from" ]; then
+                        line="$other"
+                        break
+                    fi
+                done
+            fi
+            if [ "$line" = "$from" ]; then stuck+=("${#files[@]}"); fi
         fi
     fi
     files+=("$line")
 done < "$saved"
+
+# A song that could not be moved out is still in the work folder, which a download a day later
+# would clear away. So the folder is given a name that the clean-up leaves alone, and the paths of
+# the songs in it are changed to match: once, after the loop, which needs it under its old name.
+# A song sits right in the work folder, so its new path is the new folder and its name: yt-dlp
+# writes the folder's part of the path in its own way (two slashes as one, say).
+# Only this run wrote into the work folder, so whatever else is in it is what yt-dlp left behind
+# (a cover picture that could not be converted, say). That goes first: nothing clears a kept
+# folder later.
+kept_in=""
+if [ ${#stuck[@]} -gt 0 ]; then
+    case "$work" in
+        "$DOWNLOAD_DIR"/.yt2pcloud-work.*) # only ever the folder this script made
+            for left in "$work"/* "$work"/.[!.]* "$work"/..?*; do
+                [ -e "$left" ] || [ -L "$left" ] || continue
+                for i in "${stuck[@]}"; do [ "${left##*/}" = "${files[i]##*/}" ] && continue 2; done
+                rm -rf -- "$left"
+            done
+            ;;
+    esac
+    kept_in="$DOWNLOAD_DIR/yt2pcloud kept ${work##*/.yt2pcloud-work.}"
+    mv -nT -- "$work" "$kept_in" 2> /dev/null
+    if [ ! -e "$work" ] && [ -d "$kept_in" ]; then
+        for i in "${stuck[@]}"; do files[i]="$kept_in/${files[i]##*/}"; done
+    else
+        kept_in="" # it stays in the hidden work folder: said below
+    fi
+    work="" # either way the folder is not cleared away now
+fi
 clear_work
 
 if [ ${#files[@]} -gt 0 ]; then
     echo
-    for f in "${files[@]}"; do echo "Saved: $(basename "$f")"; done
+    # where each song really is: its name alone when it is in the download folder itself, else
+    # the path from there (or, outside it, the full path)
+    for f in "${files[@]}"; do echo "Saved: ${f#"$DOWNLOAD_DIR"/}"; done
+    # each song that could not be moved out, by its name: one share can bring more than one song
+    if [ -n "$kept_in" ]; then
+        for i in "${stuck[@]}"; do
+            echo "${files[i]##*/} could not be moved into $DOWNLOAD_DIR itself," \
+                "so it is kept in the folder \"${kept_in##*/}\" there."
+        done
+    elif [ ${#stuck[@]} -gt 0 ]; then
+        for i in "${stuck[@]}"; do
+            echo "${files[i]##*/} could not be moved out of the hidden folder it was downloaded into."
+        done
+        echo "A download a day or more from now clears that folder away."
+        for i in "${stuck[@]}"; do echo "To keep it on the phone, move it out of there: ${files[i]}"; done
+    fi
     if [ $status -ne 0 ]; then
         echo "The sound was saved, but one step went wrong on the way: see the lines with ERROR above."
         kept=""

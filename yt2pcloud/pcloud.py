@@ -1007,7 +1007,12 @@ def cmd_ask(cloud, paths):
                 same, similar, fresh = _sort_out(fresh, cloud.library())
             to_upload = fresh
         elif not same and not similar:
-            print(f"Not uploaded. The file{' stays' if len(fresh) == 1 else 's stay'} on the phone.")
+            # A song the share script could not move out of its hidden work folder does not stay on the
+            # phone: a download a day or more later clears that folder away, as the share script has said.
+            hidden = any(folder.startswith(".yt2pcloud-work.") for path in fresh
+                         for folder in os.path.dirname(os.path.abspath(path)).split(os.sep))
+            print("Not uploaded." if hidden else
+                  f"Not uploaded. The file{' stays' if len(fresh) == 1 else 's stay'} on the phone.")
             return
         else:
             print(f"Not uploaded: {_these(fresh)}.")
