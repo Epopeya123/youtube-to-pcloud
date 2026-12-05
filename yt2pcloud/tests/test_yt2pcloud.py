@@ -1226,7 +1226,7 @@ class CoverTestTests(Base):
         # pCloud is busy, twice, when asked about the first sound; it cannot make the fifth one's (3001)
         r, methods = self.asking({"test1-mp3-jpeg.mp3": [5002, 5002], "test5-m4a-jpeg.m4a": [3001]})
         table = self.table(r)
-        self.assertEqual(table[0], ("picture", "title", first + "  (could not ask: code 5002)"))
+        self.assertEqual(table[0], ("picture", "title", first + "  (asking failed: code 5002)"))
         self.assertEqual(table[4], ("no picture", "no title", fifth + "  (asked for one anyway: code 3001)"))
         self.assertIn(self.DEFAULT + failed.format(5002), r.stdout)
         self.assertIn('Code 5002 is pCloud\'s answer "Internal error, no servers available. Try again later."',
@@ -1248,8 +1248,8 @@ class CoverTestTests(Base):
         # login errors, for the first and the fifth sound: no new sign-in, the login worked a moment before
         r, methods = self.asking({"test1-mp3-jpeg.mp3": [2000, 2000], "test5-m4a-jpeg.m4a": [4000, 4000]})
         table = self.table(r)
-        self.assertEqual(table[0][2], first + "  (could not ask: code 2000)")
-        self.assertEqual(table[4][2], fifth + "  (could not ask: code 4000)")
+        self.assertEqual(table[0][2], first + "  (asking failed: code 2000)")
+        self.assertEqual(table[4][2], fifth + "  (asking failed: code 4000)")
         self.assertIn(self.DEFAULT + failed.format(2000), r.stdout)
         self.assertIn("The fifth line is the m4a with a JPEG cover: " + failed.format(4000), r.stdout)
         self.assertNotIn("Sign in", r.stdout)
@@ -1369,7 +1369,7 @@ class CoverTestTests(Base):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("Could not reach pCloud", r.stderr)
         self.assertEqual([m for _, m, _ in self.calls_since(mark)].count("getthumblink"), 1)
-        self.assertNotIn("(could not ask", r.stdout)
+        self.assertNotIn("(asking failed", r.stdout)
         self.assertIn("The test sounds are removed again", r.stdout)
         self.nothing_left()
 
@@ -1659,6 +1659,49 @@ class CoverTestTests(Base):
         self.assertEqual(self.mock.removed, self.NAMES[:2])
         self.nothing_left()
         self.assertIn("The test sounds are removed again", r.stdout)
+
+    def test_an_upload_answered_without_the_files_number_is_removed_by_its_name_and_size(self):
+        seen = []
+
+        def bend(method, answer):  # the second upload is answered without the number pCloud gave the file
+            if method == "uploadfile":
+                seen.append(method)
+                if len(seen) == 2:
+                    del answer["metadata"][0]["fileid"]
+            return answer
+        self.mock.garble = bend
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("pCloud answered in a way this test does not expect (KeyError", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        # no more uploads after it; the first is removed by its number, the second by its name and size
+        self.assertEqual(self.mock.methods().count("uploadfile"), 2)
+        self.assertEqual(self.mock.removed, self.NAMES[:2])
+        self.nothing_left()
+        self.assertIn("The test sounds are removed again", r.stdout)
+
+    def test_the_clean_up_waits_at_most_30_seconds_for_each_answer(self):
+        # A connection that hangs at the clean-up would otherwise keep him waiting two minutes per request: for
+        # seven test sounds, a quarter of an hour. The test itself waits as long as any other command.
+        code = ("import sys, pcloud\n"
+                "real = pcloud._call\n"
+                "def told(host, method, params=None, upload=None, timeout=120, *args, **kwargs):\n"
+                "    print('CALL', method, timeout, file=sys.stderr, flush=True)\n"
+                "    return real(host, method, params, upload, timeout, *args, **kwargs)\n"
+                "pcloud._call = told\n"
+                "sys.exit(pcloud.main(['covertest']))\n")
+        mark = len(self.mock.calls)
+        r = subprocess.run([sys.executable, "-c", code], cwd=YT2PCLOUD, input="", text=True, capture_output=True,
+                           env=self.env, timeout=60, start_new_session=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("The test sounds are removed again", r.stdout)
+        calls = [line.split()[1:] for line in r.stderr.splitlines() if line.startswith("CALL ")]
+        self.assertEqual([m for m, _ in calls], [m for _, m, _ in self.calls_since(mark)])  # all of them, in order
+        first_removal = [m for m, _ in calls].index("deletefile")  # no test sound of an earlier run was there
+        self.assertEqual({m for m, _ in calls[first_removal:]}, {"deletefile", "listfolder", "deletefolder"})
+        self.assertEqual({t for _, t in calls[first_removal:]}, {"30"})
+        self.assertEqual({t for m, t in calls[:first_removal] if m in ("uploadfile", "listfolder")}, {"120"})
+        self.nothing_left()
 
     def test_a_clean_up_that_cannot_read_pclouds_answer_says_so_plainly(self):
         seen = []
@@ -2972,20 +3015,38 @@ class ShareScriptTests(ScriptBase):
         self.assertNotIn("stays on the phone", r.stdout)
         self.assertNotIn("uploadfile", self.mock.methods())
 
-    def test_without_a_work_folder_the_download_goes_straight_into_the_folder(self):
+    def test_without_a_work_folder_nothing_is_downloaded_and_nothing_of_yours_is_touched(self):
+        # Straight into the download folder, yt-dlp would take an older file of the song's name for the download,
+        # or, told to overwrite, remove it before the download starts: a download that then failed (the phone's
+        # storage is full, say) would cost both of these songs.
         stub = os.path.join(self.tmp, "no-mktemp-d")
         os.makedirs(stub)
         with open(os.path.join(stub, "mktemp"), "w") as f:
             f.write(f'#!/bin/sh\n[ "$1" = -d ] && exit 1\nexec "{shutil.which("mktemp")}" "$@"\n')
         os.chmod(os.path.join(stub, "mktemp"), 0o755)
         self.env["PATH"] = stub + os.pathsep + self.env["PATH"]
+        self.env["TMPDIR"] = os.path.join(self.tmp, "termux-tmp")  # where the script keeps its list of saved songs
+        os.makedirs(self.env["TMPDIR"])
         self.older_download("test_tone.m4a")
+        self.older_download("test_tone.mp3")
+        before = {}
+        for name in os.listdir(self.downloads):
+            with open(os.path.join(self.downloads, name), "rb") as f:
+                before[name] = f.read()
         r = self.share("y\n\n\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"No work folder could be made in {self.downloads}: downloading straight into it.", r.stdout)
-        self.assertEqual(os.listdir(self.downloads), ["test_tone.mp3"])
-        self.assertLess(self.seconds(os.path.join(self.downloads, "test_tone.mp3")), 3)  # not the older file's sound
-        self.assertEqual(list(self.mock.files_in("/My Music")), ["test_tone.mp3"])
+        self.assertIn(f"Nothing was downloaded: no folder could be made in {self.downloads}.\n"
+                      "Is the phone's storage full? If not, type  termux-setup-storage  and allow Termux access to "
+                      "your files.\n", r.stdout)
+        self.assertNotIn("[download]", r.stdout)  # yt-dlp never ran
+        self.assertIn("Done. Press Enter to close.", r.stdout)
+        after = {}
+        for name in os.listdir(self.downloads):
+            with open(os.path.join(self.downloads, name), "rb") as f:
+                after[name] = f.read()
+        self.assertEqual(after, before)  # both of his songs, as they were, and nothing beside them
+        self.assertEqual(os.listdir(self.env["TMPDIR"]), [])
+        self.assertNotIn("uploadfile", self.mock.methods())
 
     def test_a_download_that_is_stopped_half_way_leaves_no_work_folder(self):
         self.url = self.url.replace("test_tone", "stalled_tone")

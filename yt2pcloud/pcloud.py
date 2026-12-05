@@ -33,7 +33,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "2026.12.04"  # shown by "check", so it is clear which copy of the script a phone runs
+VERSION = "2026.12.05"  # shown by "check", so it is clear which copy of the script a phone runs
 
 CONFIG_FILE = os.environ.get("YT2PCLOUD_CONFIG") or os.path.join(
     os.path.expanduser("~"), ".config", "yt2pcloud", "pcloud.json"
@@ -1397,7 +1397,7 @@ def cmd_covertest(cloud):
                     note = (f"  [marked as having a picture, but pCloud could not make it: code {error.result}]"
                             if marked else f"  (asked for one anyway: code {error.result})")
                 else:
-                    note = f"  (could not ask: code {error.result})"
+                    note = f"  (asking failed: code {error.result})"
                 if error is not None:
                     reasons.setdefault(error.result, str(error))
                 sentence = (verdicts[marked, made] if made is not None
