@@ -31,8 +31,9 @@ description of listtokens does not mention; marks_current lets the tests try bot
 Small pictures (a file's "thumb" mark, and getthumblink). Measured on the owner's account
 on 4 December 2026 with "pcloud covers": of 273 songs, 84 of the 212 mp3 files had the
 mark and none of the 48 m4a (the ten newest made by this script, with a PNG cover inside),
-12 opus and 1 wav files; getthumblink made the picture of a song that had the mark and
-answered 1014 "Thumb can not be created from this file type." for the newest m4a. The fake
+12 opus and 1 wav files; getthumblink gave a link to the picture of a song that had the
+mark (only the link was seen: the picture itself was not downloaded) and answered 1014
+"Thumb can not be created from this file type." for the newest m4a. The fake
 therefore marks an uploaded file only when it is an mp3 that starts with an ID3 version 2.3
 tag with a picture in it (an APIC frame), and reads the title, artist and album from that
 tag. That rule is a reading of those numbers, not a measurement: which of the mp3 files

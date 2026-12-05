@@ -963,7 +963,12 @@ class CoverTestTests(Base):
     FOLDER = pcloud.COVER_TEST_FOLDER
     NAMES = [name for name, _ in pcloud.COVER_TESTS]
     DEFAULT = "The first line is the kind of file a download is by default (MP3): "
-    LEFT = ("Running pcloud covertest again removes what is left, or remove that folder in the pCloud app.")
+    LEFT = "Running pcloud covertest again removes what is left."
+    # when pCloud may have made the folder and its number never came
+    MAYBE = (f"The folder {FOLDER} may be in pCloud now. Running pcloud covertest again removes it if nothing but "
+             "test sounds is in it.")
+    # after the count of the marks, when a list of the folder left a test sound out
+    NOT_LISTED = "How many were not in pCloud's list of the folder at those times (not counted above): "
 
     def setUp(self):
         super().setUp()
@@ -1016,6 +1021,7 @@ class CoverTestTests(Base):
                                         'type."'), 1)
         self.assertEqual(self.marked(r), "2, 2, 2, 2")
         self.assertNotIn("still changing", r.stdout)
+        self.assertNotIn("not in pCloud's list", r.stdout)  # every list of the folder had every test sound
         self.assertIn(self.DEFAULT + "pCloud has a small picture for it.", r.stdout)
         self.assertNotIn("m4a with a JPEG cover", r.stdout)
         self.assertNotIn("[", r.stdout.split("What pCloud made of them")[1])  # no mark and picture that disagree
@@ -1030,10 +1036,12 @@ class CoverTestTests(Base):
         calls = self.calls_since(mark)
         methods = [m for _, m, _ in calls]
         self.assertEqual({m: methods.count(m) for m in methods},
-                         {"createfolderifnotexists": 1, "listfolder": 6, "uploadfile": 7, "getthumblink": 7,
-                          "deletefile": 7, "deletefolder": 1})
+                         {"userinfo": 1, "createfolderifnotexists": 1, "listfolder": 6, "uploadfile": 7,
+                          "getthumblink": 7, "deletefile": 7, "deletefolder": 1})
+        # the login is tried before anything else: a sign-in, if one is needed, comes before the folder
+        self.assertEqual(methods[:2], ["userinfo", "createfolderifnotexists"])
         # the marks are read four times before pCloud is asked to make any picture
-        self.assertEqual(methods[8:20], ["uploadfile"] + ["listfolder"] * 4 + ["getthumblink"] * 7)
+        self.assertEqual(methods[9:21], ["uploadfile"] + ["listfolder"] * 4 + ["getthumblink"] * 7)
         # nothing is removed, listed or uploaded anywhere but in the test's own folder, by its number
         folderid = next(p for _, m, p in calls if m == "listfolder")["folderid"]
         for _, method, params in calls:
@@ -1186,14 +1194,20 @@ class CoverTestTests(Base):
 
     def asking(self, plan):
         """Run it while pCloud answers the questions about these sounds' pictures with these errors, one per
-        question (then as usual). Returns what it printed and the methods it called."""
+        question (then as usual). Returns what it printed and the methods it called; self.asked_at holds when
+        (time.monotonic()) each sound was asked about."""
         words = {5002: "Internal error, no servers available. Try again later.", 2000: "Log in failed.",
                  4000: "Too many login tries from this IP address.",
                  3001: "Could not create thumb from the given file."}  # pCloud's docs, getthumblink
+        self.asked_at = {}
 
         def answer(method, answer):
-            if method == "getthumblink" and plan.get(self.asked_about()):
-                code = plan[self.asked_about()].pop(0)
+            if method != "getthumblink":
+                return answer
+            name = self.asked_about()
+            self.asked_at.setdefault(name, []).append(time.monotonic())
+            if plan.get(name):
+                code = plan[name].pop(0)
                 return {"result": code, "error": words[code]}
             return answer
         self.mock.garble = answer
@@ -1221,6 +1235,10 @@ class CoverTestTests(Base):
         self.assertNotIn("could not make", r.stdout)
         self.assertNotIn("The fifth line", r.stdout)  # pCloud did answer about the fifth: no picture
         self.assertEqual(methods.count("getthumblink"), 8)  # the first sound twice; a 3001 is not asked again
+        # the second question comes after a pause: 5 seconds, 0.05 in the tests (without it: a few thousandths)
+        first_two = self.asked_at["test1-mp3-jpeg.mp3"]
+        self.assertEqual(len(first_two), 2)
+        self.assertGreaterEqual(first_two[1] - first_two[0], 0.045)
         # busy once, then the link: the second answer is the one that counts
         r, methods = self.asking({"test1-mp3-jpeg.mp3": [5002]})
         self.assertEqual(self.table(r)[0], ("picture", "title", first))
@@ -1260,8 +1278,99 @@ class CoverTestTests(Base):
         self.assertIn("The fifth line is the m4a with a JPEG cover: " + unseen, r.stdout)
         self.assertNotIn("pCloud has a small picture for it", r.stdout)
         self.assertEqual(self.marked(r), "1, 1, 1, 1")  # only what pCloud's list showed is counted
+        self.assertIn(self.NOT_LISTED + "2, 2, 2, 2.", r.stdout)
         # what the test cannot see is not asked about; it is removed by its number all the same
         self.assertEqual([m for _, m, _ in self.calls_since(mark)].count("getthumblink"), 5)
+        self.nothing_left()
+
+    def hiding(self, name, looks):
+        """A garble function: at these of the four looks at the marks (1 to 4), pCloud's list of the folder leaves
+        out this test sound."""
+        listings = []
+
+        def hide(method, answer):
+            if method == "listfolder":
+                listings.append(method)
+                if len(listings) - 1 in looks:  # the first list of the folder is the one before the uploads
+                    contents = answer["metadata"].get("contents") or []
+                    answer["metadata"]["contents"] = [item for item in contents if item.get("name") != name]
+            return answer
+        return hide
+
+    def test_a_sound_missing_from_some_of_pclouds_lists_is_shown_as_the_last_list_that_had_it(self):
+        # A list of the folder that leaves out a test sound says nothing about it: its line shows what the last list
+        # that had it showed, the counts leave it out and a line says so, a mark is compared only between two lists
+        # that both have the sound, and there is a verdict only for a sound that the last list has.
+        last = "  [not in pCloud's last list of the folder]"
+        # left out at the last look: shown as the third look showed it (mark and title), not judged, not asked about
+        self.mock.garble = self.hiding("test3-mp3-png.mp3", {4})
+        mark = len(self.mock.calls)
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.table(r)[2], ("picture", "title", "mp3, PNG cover" + last))
+        self.assertEqual(self.marked(r), "2, 2, 2, 1")
+        self.assertIn(self.NOT_LISTED + "0, 0, 0, 1.", r.stdout)
+        self.assertNotIn("still changing", r.stdout)  # no mark changed
+        self.assertIn(self.DEFAULT + "pCloud has a small picture for it.", r.stdout)
+        self.assertEqual([m for _, m, _ in self.calls_since(mark)].count("getthumblink"), 6)
+        self.nothing_left()
+        # left out at the second look only: the counts and that line say so, and nothing else changes
+        self.mock.garble = self.hiding("test1-mp3-jpeg.mp3", {2})
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.table(r)[0], ("picture", "title", "mp3, JPEG cover (a download by default)"))
+        self.assertEqual(self.marked(r), "2, 1, 2, 2")
+        self.assertIn(self.NOT_LISTED + "0, 1, 0, 0.", r.stdout)
+        self.assertNotIn("still changing", r.stdout)
+        self.assertIn(self.DEFAULT + "pCloud has a small picture for it.", r.stdout)
+        self.nothing_left()
+        # the first sound left out at the last look, while the third gets its mark at that look: that change is seen
+        self.mock.slow_thumbs = {"test3-mp3-png.mp3": 3}
+        self.mock.garble = self.hiding("test1-mp3-jpeg.mp3", {4})
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        table = self.table(r)
+        self.assertEqual(table[0], ("picture", "title", "mp3, JPEG cover (a download by default)" + last))
+        self.assertEqual(table[2], ("picture", "title", "mp3, PNG cover"))
+        self.assertEqual(self.marked(r), "1, 1, 1, 1")
+        self.assertIn(self.NOT_LISTED + "0, 0, 0, 1.", r.stdout)
+        self.assertIn("The marks were still changing at the end", r.stdout)
+        self.assertIn(self.DEFAULT + "it was not in pCloud's last list of the folder, so the test cannot tell. Run "
+                      "pcloud covertest again.", r.stdout)
+        self.nothing_left()
+        # the LAST list that had it, not the first: its mark comes at the third look, and the fourth leaves it out
+        self.mock.slow_thumbs = {"test1-mp3-jpeg.mp3": 2}
+        self.mock.garble = self.hiding("test1-mp3-jpeg.mp3", {4})
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.table(r)[0], ("picture", "title", "mp3, JPEG cover (a download by default)" + last))
+        self.assertEqual(self.marked(r), "1, 1, 2, 1")
+        self.assertNotIn("still changing", r.stdout)  # it is not in both of the last two lists
+        self.nothing_left()
+        # left out of the last two lists: still shown as the list before them showed it, not as the upload answer
+        self.mock.slow_thumbs = 0
+        self.mock.garble = self.hiding("test1-mp3-jpeg.mp3", {3, 4})
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.table(r)[0], ("picture", "title", "mp3, JPEG cover (a download by default)" + last))
+        self.assertIn(self.NOT_LISTED + "0, 0, 1, 1.", r.stdout)
+        self.assertIn(self.DEFAULT + "it was not in pCloud's last list of the folder, so the test cannot tell. Run "
+                      "pcloud covertest again.", r.stdout)
+        self.nothing_left()
+
+    def test_a_lost_answer_about_a_picture_ends_the_test(self):
+        # No answer is no connection: the test ends there, the question is not asked again and nothing is said
+        # about the picture. The clean-up removes the test sounds all the same.
+        def lose(method, answer):
+            return NO_ANSWER if method == "getthumblink" else answer
+        self.mock.garble = lose
+        mark = len(self.mock.calls)
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Could not reach pCloud", r.stderr)
+        self.assertEqual([m for _, m, _ in self.calls_since(mark)].count("getthumblink"), 1)
+        self.assertNotIn("(could not ask", r.stdout)
+        self.assertIn("The test sounds are removed again", r.stdout)
         self.nothing_left()
 
     def test_an_upload_that_fails_still_removes_what_was_sent(self):
@@ -1303,6 +1412,41 @@ class CoverTestTests(Base):
         self.assertNotIn("still has something in it", r.stdout)
         self.assertNotIn("clean-up", r.stdout)
 
+    def test_an_upload_whose_answer_was_lost_counts_when_the_clean_up_fails(self):
+        # An upload whose answer never came may be in pCloud all the same, until the clean-up has looked through the
+        # folder for it; an upload that pCloud refused is not. pCloud refuses removals from the start here (none is
+        # asked for before the clean-up).
+        refused = "The clean-up did not finish (pCloud says: Internal error. Try again later.): "
+        for lose_it, refuse, where, files, removed in (
+                # three uploads were answered and the fourth may be there too: up to four, and not for sure
+                (True, 5000, f"up to 4 of the test sounds may still be in pCloud, in {self.FOLDER}", 4, False),
+                # the fourth upload was refused: exactly three, for sure
+                (False, 5000, f"3 of the test sounds are still in pCloud, in {self.FOLDER}", 3, False),
+                # the fourth was found and removed by its name and size: only the folder is left
+                (True, {"deletefolder": 5000}, f"the folder {self.FOLDER} is still in pCloud", 0, True)):
+            with self.subTest(lose_it=lose_it, refuse=refuse):
+                seen = []
+
+                def lose(method, answer, seen=seen):  # the fourth upload is stored and its answer is lost
+                    if method == "uploadfile":
+                        seen.append(method)
+                        if len(seen) == 4:
+                            return NO_ANSWER
+                    return answer
+                self.mock.garble = lose if lose_it else None
+                self.mock.upload_error = None if lose_it else (3, 2008)  # or the fourth upload is refused
+                self.mock.delete_error = refuse
+                r = self.run_cli("covertest")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("Could not reach pCloud" if lose_it else "pCloud says: User is over quota.", r.stderr)
+                self.assertEqual(self.clean_up_line(r), f"{refused}{where}. {self.LEFT}")
+                self.assertEqual(len(self.mock.files), files)
+                self.assertEqual("The test sounds are removed again" in r.stdout, removed)
+                self.mock.garble, self.mock.upload_error, self.mock.delete_error = None, None, None
+                r = self.run_cli("covertest")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.nothing_left()
+
     def test_a_test_sound_that_pcloud_stored_under_another_name_is_removed_too(self):
         # A file of the owner's has the first sound's name, so pCloud stores that upload as "test1-mp3-jpeg (1).mp3",
         # and the answer is lost on the way: its size and pCloud's way of changing a name tell it apart.
@@ -1314,6 +1458,7 @@ class CoverTestTests(Base):
             ("test1-mp3-jpeg(3).mp3", sound),
             ("test1-mp3-jpeg (4).m4a", sound),
             ("test1-mp3-jpeg.mp3 (5)", sound),
+            ("test1-mp3-jpeg (١).mp3", sound),  # an Arabic-Indic one: pCloud's digits are 0 to 9
         )]
 
         def lose(method, answer):
@@ -1328,13 +1473,15 @@ class CoverTestTests(Base):
         self.assertEqual(sorted(self.mock.files), sorted([namesake, *others]))
         self.assertIn("The test sounds are removed again", r.stdout)
         self.assertIn(f"The folder {self.FOLDER} still has something in it, so it was left in pCloud.", r.stdout)
-        # one that a run cut short left there under such a name goes at the start of the next run
+        # ones that a run cut short left there under such names go at the start of the next run, with more than
+        # one digit too
         self.mock.add_file(f"{self.FOLDER}/test5-m4a-jpeg (1).m4a", data=self.sound("test5-m4a-jpeg.m4a"))
+        self.mock.add_file(f"{self.FOLDER}/test1-mp3-jpeg (10).mp3", data=sound)
         self.mock.garble = None
         r = self.run_cli("covertest")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.mock.removed[1], "test5-m4a-jpeg (1).m4a")
-        self.assertEqual(len(self.mock.removed), 9)
+        self.assertEqual(self.mock.removed[1:3], ["test5-m4a-jpeg (1).m4a", "test1-mp3-jpeg (10).mp3"])
+        self.assertEqual(len(self.mock.removed), 10)
         self.assertEqual(sorted(self.mock.files), sorted([namesake, *others]))
 
     def test_a_folder_whose_number_never_came_is_mentioned_and_the_next_run_removes_it(self):
@@ -1344,26 +1491,64 @@ class CoverTestTests(Base):
         r = self.run_cli("covertest")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("Could not reach pCloud", r.stderr)
-        self.assertIn(f"An empty folder {self.FOLDER} may be left in pCloud. Running pcloud covertest again removes "
-                      "it, or remove that folder in the pCloud app.", r.stdout)
+        self.assertIn(self.MAYBE, r.stdout)
         self.assertNotIn("Uploading", r.stdout)
         self.assertIn(self.FOLDER, self.mock.folders)
         self.mock.garble = None
         r = self.run_cli("covertest")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("may be left", r.stdout)
+        self.assertNotIn("may be in pCloud", r.stdout)
         self.nothing_left()
+        # An error answer made no folder, a login error too (and the folder is asked for without signing in again).
+        # (The fake does make the folder before its answer is bent here; a real refusal would not.)
+        for code, words in ((2003, "Access denied. You do not have permissions to preform this operation."),
+                            (2000, "Log in failed.")):
+            with self.subTest(code=code):
+                def refuse(method, answer, code=code, words=words):
+                    return {"result": code, "error": words} if method == "createfolderifnotexists" else answer
+                self.mock.garble = refuse
+                r = self.run_cli("covertest")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"pCloud says: {words}", r.stderr)
+                self.assertNotIn("may be in pCloud", r.stdout)
+                self.assertNotIn("Sign in again", r.stdout)
 
-        def refuse(method, answer):  # pCloud refuses to make the folder: then there is none
-            if method == "createfolderifnotexists":
-                return {"result": 2003, "error": "Access denied. You do not have permissions to preform this "
-                                                 "operation."}
-            return answer
-        self.mock.garble = refuse
+    def test_a_folder_whose_number_never_came_is_kept_when_a_file_of_the_owners_is_in_it(self):
+        # The folder may hold more than test sounds, so the line does not call it empty or promise to remove it.
+        mine = self.mock.add_file(f"{self.FOLDER}/My own notes.mp3", data=b"the owner's own file")
+
+        def lose(method, answer):  # pCloud answers the request for the folder, and the answer is lost on the way
+            return NO_ANSWER if method == "createfolderifnotexists" else answer
+        self.mock.garble = lose
         r = self.run_cli("covertest")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("pCloud says: Access denied.", r.stderr)
-        self.assertNotIn("may be left", r.stdout)
+        self.assertIn("Could not reach pCloud", r.stderr)
+        self.assertIn(self.MAYBE, r.stdout)
+        self.assertNotIn("empty", r.stdout)
+        self.assertNotIn("pCloud app", r.stdout)
+        # the next run, as that line says: the folder stays, with his file in it
+        self.mock.garble = None
+        r = self.run_cli("covertest")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"The folder {self.FOLDER} still has something in it, so it was left in pCloud.", r.stdout)
+        self.assertEqual(list(self.mock.files), [mine])
+        self.assertIn(self.FOLDER, self.mock.folders)
+
+    def test_a_sign_in_that_loses_its_connection_says_nothing_about_a_folder(self):
+        # The saved login has lapsed and the sign-in loses its connection: pCloud was never asked for the folder.
+        self.mock.expire_tokens()
+
+        def lose(method, answer):
+            return NO_ANSWER if method in ("getdigest", "login") else answer
+        self.mock.garble = lose
+        mark = len(self.mock.calls)
+        r = self.run_cli("covertest", stdin=LOGIN)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Your pCloud login has expired. Sign in again.", r.stdout)
+        self.assertIn("Could not reach pCloud", r.stderr)
+        self.assertNotIn("may be in pCloud", r.stdout)
+        self.assertNotIn("createfolderifnotexists", [m for _, m, _ in self.calls_since(mark)])
+        self.assertNotIn(self.FOLDER, self.mock.folders)
 
     def test_a_clean_up_that_fails_says_what_is_left_and_the_next_run_clears_it(self):
         self.mock.delete_error = 5000
@@ -1493,9 +1678,10 @@ class CoverTestTests(Base):
         self.assertNotIn("The test sounds are removed again", r.stdout)  # it could not look whether one is left
         self.assertEqual(self.mock.files, {})  # its own uploads went first, by their numbers
 
-    def stopped(self, wait_for):
-        """Run it for real, press Ctrl+C once wait_for() says so, and return (exit code, what it printed)."""
-        run = subprocess.Popen([sys.executable, PCLOUD_PY, "covertest"], stdin=subprocess.DEVNULL, text=True,
+    def stopped(self, wait_for, stdin=subprocess.DEVNULL):
+        """Run it for real, press Ctrl+C once wait_for() says so, and return (exit code, what it printed after
+        what wait_for() read). stdin=subprocess.PIPE: a keyboard that types nothing, so a question waits."""
+        run = subprocess.Popen([sys.executable, PCLOUD_PY, "covertest"], stdin=stdin, text=True,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env, start_new_session=True,
                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         self.addCleanup(run.kill)
@@ -1547,7 +1733,7 @@ class CoverTestTests(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.nothing_left()
 
-    def test_ctrl_c_while_the_folder_is_made_says_an_empty_folder_may_be_left(self):
+    def test_ctrl_c_while_the_folder_is_made_says_the_folder_may_be_there(self):
         making = threading.Event()
 
         def slow(method, answer):  # pCloud has made the folder, and its answer takes its time
@@ -1558,14 +1744,33 @@ class CoverTestTests(Base):
         self.mock.garble = slow
         code, rest = self.stopped(lambda run: self.assertTrue(making.wait(60)))
         self.assertEqual(code, 130, rest)
-        self.assertIn(f"An empty folder {self.FOLDER} may be left in pCloud. Running pcloud covertest again removes "
-                      "it, or remove that folder in the pCloud app.", rest)
+        self.assertIn(self.MAYBE, rest)
         self.assertNotIn("Uploading", rest)
         self.assertIn(self.FOLDER, self.mock.folders)
         self.mock.garble = None
         r = self.run_cli("covertest")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.nothing_left()
+
+    def test_ctrl_c_at_the_sign_in_says_nothing_about_a_folder(self):
+        # Not signed in: pCloud is asked for the folder only after the sign-in, so stopping it at the question for
+        # the email leaves no folder, and nothing is said about one.
+        os.remove(self.config)
+        mark = len(self.mock.calls)
+
+        def at_the_email_question(run):
+            shown = ""
+            while "pCloud email" not in shown:
+                letter = run.stdout.read(1)
+                self.assertTrue(letter, shown)  # it ended before it asked
+                shown += letter
+            self.assertIn("You are not signed in to pCloud yet.", shown)
+        code, rest = self.stopped(at_the_email_question, stdin=subprocess.PIPE)
+        self.assertEqual(code, 130, rest)
+        self.assertNotIn("may be in pCloud", rest)
+        self.assertNotIn("clean-up", rest)
+        self.assertEqual(self.calls_since(mark), [])
+        self.assertNotIn(self.FOLDER, self.mock.folders)
 
     def test_without_the_test_sounds_nothing_is_sent(self):
         alone = os.path.join(self.tmp, "elsewhere", "pcloud.py")
