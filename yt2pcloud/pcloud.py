@@ -7,6 +7,7 @@
     python3 pcloud.py find WORDS               is a song with these words in its name already in pCloud?
     python3 pcloud.py seen URL                 before downloading a YouTube link: is that song already in pCloud?
     python3 pcloud.py covers                   which songs does pCloud have a small picture for?
+    python3 pcloud.py covertest                which kinds of song does pCloud make a small picture for? (a test)
     python3 pcloud.py playlists                list your playlists
     python3 pcloud.py folder [PATH]            show or change the upload folder (default: /My Music)
     python3 pcloud.py login                    sign in (saves a login token, never your password)
@@ -32,7 +33,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "2026.12.03"  # shown by "check", so it is clear which copy of the script a phone runs
+VERSION = "2026.12.05"  # shown by "check", so it is clear which copy of the script a phone runs
 
 CONFIG_FILE = os.environ.get("YT2PCLOUD_CONFIG") or os.path.join(
     os.path.expanduser("~"), ".config", "yt2pcloud", "pcloud.json"
@@ -75,6 +76,26 @@ CODE_STEP_OVER = {NETWORK, LOGIN_REQUIRED, LOGIN_FAILED, TWO_FACTOR_TIMED_OUT, T
 ALREADY_IN_PLAYLIST = 2072
 
 ALREADY_THERE = 3  # exit code of "seen": the song is in pCloud and should not be downloaded again
+
+FILE_NOT_FOUND = 2009
+FOLDER_NOT_EMPTY = 2006
+# getthumblink's two answers that no small picture can be made of a file: 1014 "Thumb can not be created from this
+# file type." and 3001 "Could not create thumb from the given file." Its other errors say nothing about the picture.
+NO_PICTURE = {1014, 3001}
+# "covertest": the tiny sounds in the folder covertest/ beside this script, and what each one is.
+# tests/make_covertest_sounds.py makes them: one tone, one picture, saved the way each kind of download carries it.
+COVER_TEST_FOLDER = "/yt2pcloud cover test"
+COVER_TEST_WAITS = (4, 6, 10)  # seconds between the four looks at the marks pCloud gave the test sounds
+COVER_TEST_RETRY_WAIT = 5  # seconds before getthumblink is asked once more, after an error not about the picture
+COVER_TESTS = (  # cmd_covertest speaks of the first and the fifth: keep their places
+    ("test1-mp3-jpeg.mp3", "mp3, JPEG cover (a download by default)"),
+    ("test2-mp3-jpeg-id3v24.mp3", "mp3, JPEG cover, tag in ID3 version 2.4"),
+    ("test3-mp3-png.mp3", "mp3, PNG cover"),
+    ("test4-mp3-no-cover.mp3", "mp3, no cover"),
+    ("test5-m4a-jpeg.m4a", 'm4a, JPEG cover (a download with AUDIO_FORMAT="m4a")'),
+    ("test6-m4a-png.m4a", "m4a, PNG cover (downloads until 3 Dec 2026)"),
+    ("test7-opus-jpeg.opus", "opus, JPEG cover"),
+)
 
 AUDIO_EXTENSIONS = {".m4a", ".mp3", ".opus", ".ogg", ".oga", ".flac", ".wav", ".aac", ".wma", ".aiff", ".aif",
                     ".amr", ".mka", ".weba", ".mp4", ".webm", ".3gp"}
@@ -732,6 +753,11 @@ def _is_audio(filename):
     return os.path.splitext(filename)[1].lower() in AUDIO_EXTENSIONS
 
 
+def _kind(filename):
+    """The kind of file a name says it is: "mp3", "m4a"."""
+    return os.path.splitext(filename)[1].lower().lstrip(".")
+
+
 def _matches(library, key):
     return [f for f in library if key and _song_key(f.get("name", "")) == key]
 
@@ -942,8 +968,10 @@ def _sort_out(paths, library):
             same[path] = exact
             print(f"Already in pCloud: {_describe(exact)}")
         elif twins:
-            similar[path] = twins[0]
-            print(f"A song with this name is already in pCloud: {_describe(twins[0])}")
+            # the one most like this file: the same name before the same kind of file before any other
+            twin = min(twins, key=lambda f: (f.get("name") != name, _kind(f.get("name", "")) != _kind(name)))
+            similar[path] = twin
+            print(f"A song with this name is already in pCloud: {_describe(twin)}")
         else:
             fresh.append(path)
     return same, similar, fresh
@@ -955,6 +983,10 @@ def _songs(count):
 
 def _these(paths):
     return os.path.basename(paths[0]) if len(paths) == 1 else f"these {len(paths)} files"
+
+
+def _named(paths):
+    return ", ".join(os.path.basename(path) for path in paths)
 
 
 def cmd_ask(cloud, paths):
@@ -979,18 +1011,34 @@ def cmd_ask(cloud, paths):
                 same, similar, fresh = _sort_out(fresh, cloud.library())
             to_upload = fresh
         elif not same and not similar:
-            print(f"Not uploaded. The file{' stays' if len(fresh) == 1 else 's stay'} on the phone.")
+            # A song the share script could not move out of its hidden work folder does not stay on the
+            # phone: a download a day or more later clears that folder away, as the share script has said.
+            hidden = any(folder.startswith(".yt2pcloud-work.") for path in fresh
+                         for folder in os.path.dirname(os.path.abspath(path)).split(os.sep))
+            print("Not uploaded." if hidden else
+                  f"Not uploaded. The file{' stays' if len(fresh) == 1 else 's stay'} on the phone.")
             return
         else:
             print(f"Not uploaded: {_these(fresh)}.")
     fileids = [f["fileid"] for f in same.values()]
     if similar:
         # The same name with another size is never sent a second time without a yes of its own.
-        if _yes(_ask(f"\nUpload {_these(list(similar))} again, as a second copy? [y/N] ")):
-            to_upload = to_upload + list(similar)
-        else:
-            fileids += [f["fileid"] for f in similar.values()]
-            print("Not uploaded again. Using what is already in pCloud.")
+        # A song that pCloud has only as another kind of file (the m4a of an earlier download, say) was
+        # never sent, and would stand beside that one under its own name: it gets a question in its own words.
+        other = [path for path, twin in similar.items() if _kind(_cloud_name(path)) != _kind(twin.get("name", ""))]
+        second = [path for path in similar if path not in other]
+        say = _named if second and other else _these  # two questions: each says which files it is about
+        for group, question, no in (
+                (second, "Upload {} again, as a second copy?", "Not uploaded again."),
+                (other, f"Upload {{}} as well? pCloud will then have both{' of each' if len(other) > 1 else ''}.",
+                 "Not uploaded.")):
+            if not group:
+                continue
+            if _yes(_ask(f"\n{question.format(say(group))} [y/N] ")):
+                to_upload = to_upload + group
+            else:
+                fileids += [similar[path]["fileid"] for path in group]
+                print(f"{no} Using what is already in pCloud.")
     fileids += _upload_all(cloud, to_upload)
     _choose_playlists(cloud, list(dict.fromkeys(fileids)))
 
@@ -1163,18 +1211,25 @@ def cmd_covers(cloud):
         return
     with_picture = [f for f in songs if f.get("thumb")]
     print(f"Songs in pCloud {cloud.folder}: {len(songs)}. pCloud has a small picture for {len(with_picture)}.")
+    # By kind of file: the picture, and whether pCloud could read the words inside the file at all.
     kinds = {}
     for f in songs:
-        kind = os.path.splitext(f.get("name", ""))[1].lower().lstrip(".") or "?"
-        kinds.setdefault(kind, []).append(bool(f.get("thumb")))
-    for kind, flags in sorted(kinds.items()):
-        print(f"  {kind}: {sum(flags)} of {len(flags)}")
-    tagged = sum(1 for f in songs if f.get("title") or f.get("artist") or f.get("album"))
-    print(f"pCloud read a title or artist from inside the file for {tagged} of them.")
+        kind = _kind(f.get("name", "")) or "?"
+        kinds.setdefault(kind, []).append(f)
+    for kind, files in sorted(kinds.items()):
+        tagged = sum(1 for f in files if f.get("title") or f.get("artist") or f.get("album"))
+        print(f"  {kind}: picture for {sum(1 for f in files if f.get('thumb'))} of {len(files)}; "
+              f"title or artist read from inside the file for {tagged}")
     print("The newest songs:")
     for f in songs[:10]:
         print(f"  {'picture   ' if f.get('thumb') else 'no picture'}  {_describe(f)}")
-    # The flag is pCloud's promise; ask it to really make one picture of each kind.
+    older = with_picture[sum(1 for f in songs[:10] if f.get("thumb")):][:5]
+    if older:  # which songs do have one tells where they came from
+        print("The newest of the other songs that have a picture:")
+        for f in older:
+            print(f"  picture     {_describe(f)}")
+    # The flag is pCloud's promise; ask it for a link to the picture of one song of each kind. A link is all that
+    # is seen: the picture itself is not downloaded.
     samples = [("a song marked as having a picture", next(iter(with_picture), None)),
                ("a song marked as having none", next((f for f in songs if not f.get("thumb")), None))]
     for what, song in samples:
@@ -1183,12 +1238,252 @@ def cmd_covers(cloud):
         try:
             _call(cloud.host, "getthumblink", {"auth": cloud.auth, "fileid": song["fileid"], "size": "128x128"},
                   timeout=30)
-            outcome = "pCloud made the picture"
+            outcome = "pCloud gave a link to a small picture"
         except PCloudError as e:
             if e.result == NETWORK:
                 raise
-            outcome = f"pCloud could not make one (code {e.result}: {e})"
+            outcome = (f"pCloud could not make one (code {e.result}: {e})" if e.result in NO_PICTURE
+                       else f"pCloud's answer says nothing about the picture (code {e.result}: {e})")
         print(f"Asked pCloud for the picture of {what}: {outcome}.")
+
+
+def cmd_covertest(cloud):
+    """Which kinds of song does pCloud make a small picture for? Measured with tiny test sounds.
+
+    They go into a folder of their own, pCloud's marks are read, and they are removed again. Only ever
+    removed: what this run uploaded, by the number pCloud gave each file, and files in that folder with the
+    very same size as a test sound and its very same name, or that name as pCloud changes it when the name is
+    taken ("test1-mp3-jpeg (1).mp3"): an upload whose answer never arrived, a run that was cut short.
+    """
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "covertest")
+    paths = [os.path.join(here, name) for name, _ in COVER_TESTS]
+    if not all(os.path.isfile(path) for path in paths):
+        raise PCloudError(0, f"The test sounds are not in {here}. They come with this script: update it "
+                             "the way the README says, then try again.")
+    ours = {_cloud_name(path): os.path.getsize(path) for path in paths}
+    quick = 0.01 if os.environ.get("YT2PCLOUD_COVERTEST_QUICK") else 1  # the tests do not sit through the waits
+    again = f"Run {COMMAND} covertest again."
+    print(f"{len(paths)} tiny test sounds go into a folder of their own in pCloud ({COVER_TEST_FOLDER}). pCloud is "
+          "then asked which of them it has a small picture for, and they are removed again. Your songs are not "
+          "touched. It takes about a minute.")
+    folderid, uploaded, timeout = None, [], cloud.timeout
+    # True from the moment the request for the folder is on its way, unless pCloud answers it with an error: with
+    # no number for the folder, pCloud may have made it all the same.
+    folder_asked = False
+    # 1 while an upload is on its way, and after one whose answer never came (pCloud may have stored it all the
+    # same) until the clean-up has looked through the folder for it.
+    unanswered = 0
+
+    def in_folder():
+        contents = cloud.call("listfolder", {"folderid": folderid})["metadata"].get("contents") or []
+        return [item for item in contents if not item.get("isfolder")]
+
+    def remove(fileid):
+        try:
+            cloud.call("deletefile", {"fileid": fileid})
+        except PCloudError as e:
+            if e.result != FILE_NOT_FOUND:  # gone already is as good as removed
+                raise
+
+    def is_test_sound(item):
+        """The very same size as a test sound, and its very same name or that name as pCloud changes it when an
+        upload's name is taken there ("test1-mp3-jpeg (1).mp3": digits in brackets). Nothing looser."""
+        name = item.get("name")
+        if not isinstance(name, str):
+            return False
+        renamed = re.fullmatch(r"(.+) \([0-9]+\)(\.[^.]+)", name)
+        if renamed and name not in ours:
+            name = renamed.group(1) + renamed.group(2)
+        return name in ours and ours[name] == item.get("size")
+
+    def remove_strays():
+        """Test sounds in the folder that this run has no number for."""
+        strays = [item["fileid"] for item in in_folder() if "fileid" in item and is_test_sound(item)]
+        for fileid in strays:
+            remove(fileid)
+        return len(strays)
+
+    def look():
+        """For each upload, what pCloud's list of the folder says about it: None when it is not in the list."""
+        now = {item.get("fileid"): item for item in in_folder()}
+        return [now.get(sent["fileid"]) for sent in uploaded]
+
+    def marks(listed):
+        return [None if item is None else bool(item.get("thumb")) for item in listed]
+
+    def picture_link(fileid):
+        """Ask pCloud for a link to the file's small picture. None when it gave one, else pCloud's error.
+
+        An error that is not about the picture (a busy server, a fault with the login) is asked about once more,
+        after a pause. Always with the login that the looks at the folder used a moment ago, never by signing in
+        again: a login error here, seconds after that login worked, says nothing about the picture, and signing
+        in again could ask for the password twice per test sound. A login that really ended is signed in again
+        by the clean-up, which needs it to remove the test sounds.
+        """
+        for attempt in (1, 2):
+            try:
+                _call(cloud.host, "getthumblink", {"auth": cloud.auth, "fileid": fileid, "size": "128x128"},
+                      timeout=30)
+                return None
+            except PCloudError as e:
+                if e.result == NETWORK:
+                    raise  # no connection: the test ends here, and the clean-up says what is left
+                if e.result in NO_PICTURE or attempt == 2:
+                    return e
+            time.sleep(COVER_TEST_RETRY_WAIT * quick)
+
+    try:
+        cloud.call("userinfo")  # a sign-in, when one is needed, happens here: before pCloud is asked for the folder
+        # Then the folder, in one request and with no sign-in in between (cloud.call could start one). An error
+        # answer, a login error included, made no folder; an answer that never came or could not be read may have.
+        folder_asked = True
+        try:
+            folderid = _call(cloud.host, "createfolderifnotexists", {"path": COVER_TEST_FOLDER, "auth": cloud.auth},
+                             timeout=cloud.timeout)["metadata"]["folderid"]
+        except PCloudError as e:
+            folder_asked = e.result == NETWORK
+            raise
+        remove_strays()  # what a run that was cut short left there
+        print("Uploading the test sounds ...", flush=True)
+        for path in paths:
+            unanswered = 1
+            try:
+                sent = cloud.call("uploadfile", {"folderid": folderid, "nopartial": 1, "renameifexists": 1},
+                                  upload=path)["metadata"][0]
+            except PCloudError as e:
+                unanswered = int(e.result == NETWORK)  # an upload that pCloud refused stored nothing
+                raise
+            uploaded.append({**sent, "fileid": sent["fileid"]})  # without that number it could not be removed
+            unanswered = 0
+        # pCloud may need a while to look into a file, and not the same while for each. So its marks are read
+        # four times, and only then is it asked for the pictures (asking could change the marks).
+        print(f"Giving pCloud {sum(COVER_TEST_WAITS)} seconds to look at them ...", flush=True)
+        looks = [look()]
+        for wait in COVER_TEST_WAITS:
+            time.sleep(wait * quick)
+            looks.append(look())
+        before, listed = looks[-2], looks[-1]
+        # For each upload, the last entry that pCloud's list showed for it (None when no list showed it): a list
+        # that leaves a test sound out says nothing about its mark or its title.
+        last_seen = [next((found[n] for found in reversed(looks) if found[n] is not None), None)
+                     for n in range(len(uploaded))]
+        print(f"What pCloud made of them, {sum(COVER_TEST_WAITS)} seconds after the uploads "
+              "(a small picture? the title read from inside the file?):")
+        # What the mark and the answer to "a link to its picture, please" say together. A link is all that is
+        # seen of a picture: it is not downloaded.
+        verdicts = {(True, True): "pCloud has a small picture for it.",
+                    (False, False): "pCloud has no small picture for it.",
+                    (False, True): "pCloud does not mark it as having a small picture, yet gave a link to one "
+                                   "when asked.",
+                    (True, False): "pCloud marks it as having a small picture, but could not make one."}
+        states, sentences, reasons = [], [], {}
+        for (_, what), sent, item, last in zip(COVER_TESTS, uploaded, listed, last_seen):
+            shown = sent if last is None else last  # in no list at all: as pCloud answered the upload
+            marked, made = bool(shown.get("thumb")), None  # made stays None when the test cannot tell
+            if item is None and last is None:
+                note = "  [not in pCloud's list of the folder]"
+                sentence = f"it was not in pCloud's list of the folder, so the test could not see it. {again}"
+            elif item is None:
+                note = "  [not in pCloud's last list of the folder]"
+                sentence = f"it was not in pCloud's last list of the folder, so the test cannot tell. {again}"
+            else:
+                error = picture_link(sent["fileid"])
+                if error is None:
+                    made = True
+                    note = ("" if marked
+                            else "  [not marked as having a picture, yet pCloud gave a picture link when asked]")
+                elif error.result in NO_PICTURE:
+                    made = False
+                    note = (f"  [marked as having a picture, but pCloud could not make it: code {error.result}]"
+                            if marked else f"  (asked for one anyway: code {error.result})")
+                else:
+                    note = f"  (asking failed: code {error.result})"
+                if error is not None:
+                    reasons.setdefault(error.result, str(error))
+                sentence = (verdicts[marked, made] if made is not None
+                            else f"asking pCloud about its small picture failed (code {error.result}), so the "
+                                 f"test cannot tell. {again}")
+            states.append(None if made is None else (marked, made))
+            sentences.append(sentence)
+            read = shown.get("title") or shown.get("artist") or shown.get("album")
+            print(f"  {'picture   ' if marked else 'no picture'}  {'title   ' if read else 'no title'}  {what}{note}")
+        for code, words in reasons.items():
+            print(f"Code {code} is pCloud's answer \"{words}\"")
+        seconds = [sum(COVER_TEST_WAITS[:n + 1]) for n in range(len(COVER_TEST_WAITS))]
+        print("How many were marked as having a picture right after the uploads, then "
+              f"{', '.join(map(str, seconds[:-1]))} and {seconds[-1]} seconds later: "
+              f"{', '.join(str(marks(found).count(True)) for found in looks)}.")  # what the list showed, no more
+        if any(None in found for found in looks):
+            print("How many were not in pCloud's list of the folder at those times (not counted above): "
+                  f"{', '.join(str(found.count(None)) for found in looks)}.")
+        # Only a sound that is in both of the last two lists can show whether its mark changed.
+        if any(a is not None and b is not None and a != b for a, b in zip(marks(before), marks(listed))):
+            print("The marks were still changing at the end, so the lines above may not be pCloud's last word.")
+        print(f"The first line is the kind of file a download is by default (MP3): {sentences[0]}")
+        if states[4] is None:
+            print(f"The fifth line is the m4a with a JPEG cover: {sentences[4]}")
+        elif states[4] == (True, True):
+            print("It has one for the m4a with a JPEG cover too, so MP3 may not be needed." if states[0] == (True, True)
+                  else "pCloud does have one for the m4a with a JPEG cover (the fifth line).")
+    except (KeyError, IndexError, TypeError, AttributeError) as e:
+        raise PCloudError(0, "pCloud answered in a way this test does not expect "
+                             f"({type(e).__name__}: {e}). Copy this line to Claude.") from None
+    finally:
+        cloud.timeout = 30  # the clean-up must not hang for minutes when the connection is gone
+        left, removed = len(uploaded), 0
+        if folder_asked and folderid is None:  # pCloud may have made the folder, and its number never came
+            # The folder may hold something already (a file of the owner's, what a run cut short left there): the
+            # next run removes it only when nothing but test sounds is in it, so no advice to remove it by hand.
+            print(f"The folder {COVER_TEST_FOLDER} may be in pCloud now. Running {COMMAND} covertest again removes "
+                  "it if nothing but test sounds is in it.")
+        try:
+            for sent in uploaded:
+                remove(sent["fileid"])
+                left -= 1
+                removed += 1
+            if folderid is not None:
+                try:
+                    removed += remove_strays()  # an upload can have arrived although its answer never came
+                except PCloudError as e:
+                    if e.result not in NO_SUCH_FOLDER:  # gone already is as good as removed
+                        raise
+                unanswered = 0  # if it had arrived, it was in the folder and is removed now
+            if removed:
+                print("The test sounds are removed again (what is removed stays in pCloud's Trash for some days).")
+            if folderid is not None:
+                try:
+                    cloud.call("deletefolder", {"folderid": folderid})
+                except PCloudError as e:
+                    if e.result == FOLDER_NOT_EMPTY:
+                        print(f"The folder {COVER_TEST_FOLDER} still has something in it, so it was left in pCloud.")
+                    elif e.result not in NO_SUCH_FOLDER:
+                        raise
+        except (PCloudError, KeyboardInterrupt, KeyError, IndexError, TypeError, AttributeError) as e:
+            why = ("it was stopped" if isinstance(e, KeyboardInterrupt)
+                   else _in_words(e) if isinstance(e, PCloudError)
+                   else "pCloud answered in a way this test does not expect")
+            # A request whose answer never came (Ctrl+C, a lost connection) may have gone through all the same: a
+            # removal, or an upload that the clean-up could not look for.
+            unsure = (isinstance(e, KeyboardInterrupt) or (isinstance(e, PCloudError) and e.result == NETWORK)
+                      or bool(unanswered))
+            left += unanswered
+            if not left:
+                where = f"the folder {COVER_TEST_FOLDER} {'may still be' if unsure else 'is still'} in pCloud"
+            elif unsure:
+                where = (f"{'up to ' if left > 1 else ''}{left} of the test sounds may still be in pCloud, "
+                         f"in {COVER_TEST_FOLDER}")
+            else:
+                where = (f"{left} of the test sounds {'is' if left == 1 else 'are'} still in pCloud, "
+                         f"in {COVER_TEST_FOLDER}")
+            # No advice to remove the folder by hand: something else may be in it (see the folder line above). The
+            # next run removes the test sounds and the folder, and says so when something else is in it.
+            print(f"The clean-up did not finish ({why}): {where}. Running {COMMAND} covertest again removes what "
+                  "is left.")
+            if isinstance(e, KeyboardInterrupt):
+                raise
+        finally:
+            cloud.timeout = timeout
+    print('Copy everything from "What pCloud made of them" on to Claude.')
 
 
 def _in_words(error):
@@ -1210,6 +1505,7 @@ def main(argv=None):
     sub.add_parser("whoami", help="show the saved login")
     sub.add_parser("playlists", help="list your playlists")
     sub.add_parser("covers", help="which songs does pCloud have a small picture for?")
+    sub.add_parser("covertest", help="which kinds of song does pCloud make a small picture for? (a test)")
     folder = sub.add_parser("folder", help="show or change the upload folder")
     folder.add_argument("path", nargs="?")
     ask = sub.add_parser("upload", aliases=["ask"], help="ask before uploading, then pick playlists")
@@ -1259,6 +1555,8 @@ def main(argv=None):
                 print(f"{playlist['name']}  ({_songs(playlist.get('items') or 0)})")
         elif args.command == "covers":
             cmd_covers(cloud)
+        elif args.command == "covertest":
+            cmd_covertest(cloud)
         elif args.command == "folder":
             if args.path:
                 path = "/" + args.path.strip("/")
