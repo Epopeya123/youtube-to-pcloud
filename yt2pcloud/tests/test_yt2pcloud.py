@@ -962,7 +962,10 @@ class CoverTestTests(Base):
     SOUNDS = os.path.join(YT2PCLOUD, "covertest")
     FOLDER = pcloud.COVER_TEST_FOLDER
     NAMES = [name for name, _ in pcloud.COVER_TESTS]
-    DEFAULT = "The first line is the kind of file a download is by default (MP3): "
+    # the two sentences after the table, always both and in this order: the fifth line (the kind of file a download
+    # is by default), then the first (an MP3)
+    DEFAULT = "The fifth line is the kind of file a download is by default (m4a, JPEG cover): "
+    MP3 = 'The first line is an MP3 as AUDIO_FORMAT="mp3" makes it: '
     LEFT = "Running pcloud covertest again removes what is left."
     # when pCloud may have made the folder and its number never came
     MAYBE = (f"The folder {FOLDER} may be in pCloud now. Running pcloud covertest again removes it if nothing but "
@@ -994,6 +997,11 @@ class CoverTestTests(Base):
         self.assertEqual(self.mock.files, {})
         self.assertNotIn(self.FOLDER, self.mock.folders)
 
+    def assertVerdicts(self, r, fifth, first):
+        """The two sentences after the table, each one whole and one after the other: the fifth line's, then the
+        first's."""
+        self.assertIn(f"\n{self.DEFAULT}{fifth}\n{self.MP3}{first}\n", r.stdout)
+
     def asked_about(self):
         """For a garble function: the name of the file that the request being answered is about."""
         return self.mock.files[int(self.mock.calls[-1][2]["fileid"])]["name"]
@@ -1009,11 +1017,11 @@ class CoverTestTests(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         asked = "  (asked for one anyway: code 1014)"  # what pCloud said when asked to make the picture all the same
         self.assertEqual(self.table(r), [  # with the fake's rule: an mp3 with a picture in an ID3 v2.3 tag
-            ("picture", "title", "mp3, JPEG cover (a download by default)"),
+            ("picture", "title", 'mp3, JPEG cover (a download with AUDIO_FORMAT="mp3")'),
             ("no picture", "no title", "mp3, JPEG cover, tag in ID3 version 2.4" + asked),
             ("picture", "title", "mp3, PNG cover"),
             ("no picture", "title", "mp3, no cover" + asked),
-            ("no picture", "no title", 'm4a, JPEG cover (a download with AUDIO_FORMAT="m4a")' + asked),
+            ("no picture", "no title", "m4a, JPEG cover (a download by default)" + asked),
             ("no picture", "no title", "m4a, PNG cover (downloads until 3 Dec 2026)" + asked),
             ("no picture", "no title", "opus, JPEG cover" + asked),
         ])
@@ -1022,8 +1030,9 @@ class CoverTestTests(Base):
         self.assertEqual(self.marked(r), "2, 2, 2, 2")
         self.assertNotIn("still changing", r.stdout)
         self.assertNotIn("not in pCloud's list", r.stdout)  # every list of the folder had every test sound
-        self.assertIn(self.DEFAULT + "pCloud has a small picture for it.", r.stdout)
-        self.assertNotIn("m4a with a JPEG cover", r.stdout)
+        # the two sentences, and right after them the clean-up: nothing else is said about the pictures
+        self.assertIn(f"\n{self.DEFAULT}pCloud has no small picture for it.\n{self.MP3}pCloud has a small picture "
+                      "for it.\nThe test sounds are removed again", r.stdout)
         self.assertNotIn("[", r.stdout.split("What pCloud made of them")[1])  # no mark and picture that disagree
         self.assertIn("The test sounds are removed again", r.stdout)
         self.assertNotIn("clean-up", r.stdout)
@@ -1123,7 +1132,7 @@ class CoverTestTests(Base):
                 self.assertEqual(self.marked(r), counted)
                 self.assertEqual("The marks were still changing at the end, so the lines above may not be pCloud's "
                                  "last word." in r.stdout, changing)
-                self.assertIn(self.DEFAULT + "pCloud has a small picture for it.", r.stdout)
+                self.assertVerdicts(r, "pCloud has no small picture for it.", "pCloud has a small picture for it.")
                 self.nothing_left()
 
     def test_a_mark_that_comes_later_than_the_others_is_still_seen(self):
@@ -1134,19 +1143,19 @@ class CoverTestTests(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.marked(r), "5, 5, 6, 6")
         self.assertEqual(self.table(r)[4][0], "picture")
-        self.assertIn("It has one for the m4a with a JPEG cover too, so MP3 may not be needed.", r.stdout)
+        self.assertVerdicts(r, "pCloud has a small picture for it.", "pCloud has a small picture for it.")
 
     def test_a_mark_that_never_came_does_not_hide_a_picture_pcloud_can_make(self):
         self.mock.slow_thumbs = 9  # no mark in any of the four looks; the fake makes the picture all the same
         r = self.run_cli("covertest")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.marked(r), "0, 0, 0, 0")
-        self.assertEqual(self.table(r)[0], ("no picture", "title", "mp3, JPEG cover (a download by default)"
-                                            "  [not marked as having a picture, yet pCloud gave a picture link when "
-                                            "asked]"))
-        self.assertIn(self.DEFAULT + "pCloud does not mark it as having a small picture, yet gave a link to one "
-                      "when asked.", r.stdout)
-        self.assertNotIn("pCloud has no small picture for it", r.stdout)
+        self.assertEqual(self.table(r)[0], ("no picture", "title", 'mp3, JPEG cover (a download with '
+                                            'AUDIO_FORMAT="mp3")  [not marked as having a picture, yet pCloud gave a '
+                                            "picture link when asked]"))
+        # the m4a never gets the mark from the fake, and no picture either
+        self.assertVerdicts(r, "pCloud has no small picture for it.", "pCloud does not mark it as having a small "
+                            "picture, yet gave a link to one when asked.")
 
     def test_when_pcloud_makes_no_picture_at_all_it_says_so(self):
         self.mock.thumb_rule = lambda name, data: False
@@ -1154,24 +1163,20 @@ class CoverTestTests(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual({line[0] for line in self.table(r)}, {"no picture"})
         self.assertEqual(self.marked(r), "0, 0, 0, 0")
-        self.assertIn(self.DEFAULT + "pCloud has no small picture for it.", r.stdout)
-        self.assertNotIn("m4a with a JPEG cover", r.stdout)
+        self.assertVerdicts(r, "pCloud has no small picture for it.", "pCloud has no small picture for it.")
         self.nothing_left()
 
     def test_a_picture_for_m4a_is_pointed_out(self):
         self.mock.thumb_rule = lambda name, data: name.endswith((".mp3", ".m4a"))
         r = self.run_cli("covertest")
         self.assertEqual([line[0] for line in self.table(r)], ["picture"] * 6 + ["no picture"])
-        self.assertIn(self.DEFAULT + "pCloud has a small picture for it.", r.stdout)
-        self.assertIn("It has one for the m4a with a JPEG cover too, so MP3 may not be needed.", r.stdout)
+        self.assertVerdicts(r, "pCloud has a small picture for it.", "pCloud has a small picture for it.")
 
     def test_a_picture_for_m4a_alone_does_not_speak_of_mp3_as_having_one(self):
         self.mock.thumb_rule = lambda name, data: name.endswith(".m4a")
         r = self.run_cli("covertest")
         self.assertEqual([line[0] for line in self.table(r)], ["no picture"] * 4 + ["picture"] * 2 + ["no picture"])
-        self.assertIn(self.DEFAULT + "pCloud has no small picture for it.", r.stdout)
-        self.assertIn("pCloud does have one for the m4a with a JPEG cover (the fifth line).", r.stdout)
-        self.assertNotIn("too, so MP3 may not be needed", r.stdout)
+        self.assertVerdicts(r, "pCloud has a small picture for it.", "pCloud has no small picture for it.")
 
     def test_a_mark_and_a_picture_that_disagree_are_shown(self):
         self.mock.unmakeable = {"test1-mp3-jpeg.mp3"}  # marked, but the picture cannot be made
@@ -1186,11 +1191,12 @@ class CoverTestTests(Base):
         r = self.run_cli("covertest")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         table = self.table(r)
-        self.assertEqual(table[0], ("picture", "title", "mp3, JPEG cover (a download by default)"
+        self.assertEqual(table[0], ("picture", "title", 'mp3, JPEG cover (a download with AUDIO_FORMAT="mp3")'
                                     "  [marked as having a picture, but pCloud could not make it: code 1014]"))
         self.assertEqual(table[2], ("no picture", "title", "mp3, PNG cover"
                                     "  [not marked as having a picture, yet pCloud gave a picture link when asked]"))
-        self.assertIn(self.DEFAULT + "pCloud marks it as having a small picture, but could not make one.", r.stdout)
+        self.assertVerdicts(r, "pCloud has no small picture for it.", "pCloud marks it as having a small picture, "
+                            "but could not make one.")
 
     def asking(self, plan):
         """Run it while pCloud answers the questions about these sounds' pictures with these errors, one per
@@ -1228,12 +1234,12 @@ class CoverTestTests(Base):
         table = self.table(r)
         self.assertEqual(table[0], ("picture", "title", first + "  (asking failed: code 5002)"))
         self.assertEqual(table[4], ("no picture", "no title", fifth + "  (asked for one anyway: code 3001)"))
-        self.assertIn(self.DEFAULT + failed.format(5002), r.stdout)
+        # pCloud did answer about the fifth: no picture
+        self.assertVerdicts(r, "pCloud has no small picture for it.", failed.format(5002))
         self.assertIn('Code 5002 is pCloud\'s answer "Internal error, no servers available. Try again later."',
                       r.stdout)
         self.assertIn('Code 3001 is pCloud\'s answer "Could not create thumb from the given file."', r.stdout)
         self.assertNotIn("could not make", r.stdout)
-        self.assertNotIn("The fifth line", r.stdout)  # pCloud did answer about the fifth: no picture
         self.assertEqual(methods.count("getthumblink"), 8)  # the first sound twice; a 3001 is not asked again
         # the second question comes after a pause: 5 seconds, 0.05 in the tests (without it: a few thousandths)
         first_two = self.asked_at["test1-mp3-jpeg.mp3"]
@@ -1242,7 +1248,7 @@ class CoverTestTests(Base):
         # busy once, then the link: the second answer is the one that counts
         r, methods = self.asking({"test1-mp3-jpeg.mp3": [5002]})
         self.assertEqual(self.table(r)[0], ("picture", "title", first))
-        self.assertIn(self.DEFAULT + "pCloud has a small picture for it.", r.stdout)
+        self.assertVerdicts(r, "pCloud has no small picture for it.", "pCloud has a small picture for it.")
         self.assertNotIn("5002", r.stdout)
         self.assertEqual(methods.count("getthumblink"), 8)
         # login errors, for the first and the fifth sound: no new sign-in, the login worked a moment before
@@ -1250,8 +1256,7 @@ class CoverTestTests(Base):
         table = self.table(r)
         self.assertEqual(table[0][2], first + "  (asking failed: code 2000)")
         self.assertEqual(table[4][2], fifth + "  (asking failed: code 4000)")
-        self.assertIn(self.DEFAULT + failed.format(2000), r.stdout)
-        self.assertIn("The fifth line is the m4a with a JPEG cover: " + failed.format(4000), r.stdout)
+        self.assertVerdicts(r, failed.format(4000), failed.format(2000))
         self.assertNotIn("Sign in", r.stdout)
         self.assertNotIn("login", methods)
         self.assertEqual(methods.count("getthumblink"), 9)
@@ -1274,8 +1279,7 @@ class CoverTestTests(Base):
         self.assertEqual(table[0], ("picture", "no title", pcloud.COVER_TESTS[0][1] + missing))
         self.assertEqual(table[4], ("no picture", "no title", pcloud.COVER_TESTS[4][1] + missing))
         unseen = "it was not in pCloud's list of the folder, so the test could not see it. Run pcloud covertest again."
-        self.assertIn(self.DEFAULT + unseen, r.stdout)
-        self.assertIn("The fifth line is the m4a with a JPEG cover: " + unseen, r.stdout)
+        self.assertVerdicts(r, unseen, unseen)
         self.assertNotIn("pCloud has a small picture for it", r.stdout)
         self.assertEqual(self.marked(r), "1, 1, 1, 1")  # only what pCloud's list showed is counted
         self.assertIn(self.NOT_LISTED + "2, 2, 2, 2.", r.stdout)
@@ -1311,18 +1315,18 @@ class CoverTestTests(Base):
         self.assertEqual(self.marked(r), "2, 2, 2, 1")
         self.assertIn(self.NOT_LISTED + "0, 0, 0, 1.", r.stdout)
         self.assertNotIn("still changing", r.stdout)  # no mark changed
-        self.assertIn(self.DEFAULT + "pCloud has a small picture for it.", r.stdout)
+        self.assertVerdicts(r, "pCloud has no small picture for it.", "pCloud has a small picture for it.")
         self.assertEqual([m for _, m, _ in self.calls_since(mark)].count("getthumblink"), 6)
         self.nothing_left()
         # left out at the second look only: the counts and that line say so, and nothing else changes
         self.mock.garble = self.hiding("test1-mp3-jpeg.mp3", {2})
         r = self.run_cli("covertest")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.table(r)[0], ("picture", "title", "mp3, JPEG cover (a download by default)"))
+        self.assertEqual(self.table(r)[0], ("picture", "title", 'mp3, JPEG cover (a download with AUDIO_FORMAT="mp3")'))
         self.assertEqual(self.marked(r), "2, 1, 2, 2")
         self.assertIn(self.NOT_LISTED + "0, 1, 0, 0.", r.stdout)
         self.assertNotIn("still changing", r.stdout)
-        self.assertIn(self.DEFAULT + "pCloud has a small picture for it.", r.stdout)
+        self.assertVerdicts(r, "pCloud has no small picture for it.", "pCloud has a small picture for it.")
         self.nothing_left()
         # the first sound left out at the last look, while the third gets its mark at that look: that change is seen
         self.mock.slow_thumbs = {"test3-mp3-png.mp3": 3}
@@ -1330,20 +1334,21 @@ class CoverTestTests(Base):
         r = self.run_cli("covertest")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         table = self.table(r)
-        self.assertEqual(table[0], ("picture", "title", "mp3, JPEG cover (a download by default)" + last))
+        self.assertEqual(table[0], ("picture", "title", 'mp3, JPEG cover (a download with AUDIO_FORMAT="mp3")' + last))
         self.assertEqual(table[2], ("picture", "title", "mp3, PNG cover"))
         self.assertEqual(self.marked(r), "1, 1, 1, 1")
         self.assertIn(self.NOT_LISTED + "0, 0, 0, 1.", r.stdout)
         self.assertIn("The marks were still changing at the end", r.stdout)
-        self.assertIn(self.DEFAULT + "it was not in pCloud's last list of the folder, so the test cannot tell. Run "
-                      "pcloud covertest again.", r.stdout)
+        self.assertVerdicts(r, "pCloud has no small picture for it.", "it was not in pCloud's last list of the "
+                            "folder, so the test cannot tell. Run pcloud covertest again.")
         self.nothing_left()
         # the LAST list that had it, not the first: its mark comes at the third look, and the fourth leaves it out
         self.mock.slow_thumbs = {"test1-mp3-jpeg.mp3": 2}
         self.mock.garble = self.hiding("test1-mp3-jpeg.mp3", {4})
         r = self.run_cli("covertest")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.table(r)[0], ("picture", "title", "mp3, JPEG cover (a download by default)" + last))
+        self.assertEqual(self.table(r)[0], ("picture", "title", 'mp3, JPEG cover (a download with AUDIO_FORMAT="mp3")'
+                                            + last))
         self.assertEqual(self.marked(r), "1, 1, 2, 1")
         self.assertNotIn("still changing", r.stdout)  # it is not in both of the last two lists
         self.nothing_left()
@@ -1352,10 +1357,11 @@ class CoverTestTests(Base):
         self.mock.garble = self.hiding("test1-mp3-jpeg.mp3", {3, 4})
         r = self.run_cli("covertest")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.table(r)[0], ("picture", "title", "mp3, JPEG cover (a download by default)" + last))
+        self.assertEqual(self.table(r)[0], ("picture", "title", 'mp3, JPEG cover (a download with AUDIO_FORMAT="mp3")'
+                                            + last))
         self.assertIn(self.NOT_LISTED + "0, 0, 1, 1.", r.stdout)
-        self.assertIn(self.DEFAULT + "it was not in pCloud's last list of the folder, so the test cannot tell. Run "
-                      "pcloud covertest again.", r.stdout)
+        self.assertVerdicts(r, "pCloud has no small picture for it.", "it was not in pCloud's last list of the "
+                            "folder, so the test cannot tell. Run pcloud covertest again.")
         self.nothing_left()
 
     def test_a_lost_answer_about_a_picture_ends_the_test(self):
@@ -2508,6 +2514,11 @@ class ShareScriptTests(ScriptBase):
 
     def setUp(self):
         super().setUp()
+        # Most of these tests ask for MP3, the way AUDIO_FORMAT="mp3" in settings.sh does: the MP3 way has the most
+        # steps (a conversion, a tag of its own), and moving a song out of the work folder is the same for both kinds
+        # of file. A test that sets the format itself adds its line after this one (settings.sh is read from top to
+        # bottom: the last line wins). The tests of the default (m4a) take this line out: default_format().
+        self.setting('AUDIO_FORMAT="mp3"')
         self.logged_in()
         media = os.path.join(self.tmp, "www")
         os.makedirs(media)
@@ -2543,19 +2554,28 @@ class ShareScriptTests(ScriptBase):
     def share(self, stdin):
         return self.script("termux-url-opener", self.url, stdin)
 
+    def default_format(self):
+        """A settings file without any AUDIO_FORMAT line, as on a phone where it was never set."""
+        with open(self.settings) as f:
+            kept = [line for line in f if not line.startswith("AUDIO_FORMAT=")]
+        with open(self.settings, "w") as f:
+            f.writelines(kept)
+
     def test_download_then_upload_and_playlist(self):
+        self.default_format()
         r = self.share("y\n2\n\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(os.listdir(self.downloads), ["test_tone.mp3"])
-        self.assertIn("Saved: test_tone.mp3", r.stdout)
-        self.assertEqual(list(self.mock.files_in("/My Music")), ["test_tone.mp3"])
+        self.assertEqual(os.listdir(self.downloads), ["test_tone.m4a"])
+        self.assertIn("Saved: test_tone.m4a", r.stdout)
+        self.assertEqual(list(self.mock.files_in("/My Music")), ["test_tone.m4a"])
         self.assertEqual(len(self.mock.playlist("Gym")["files"]), 1)
         self.assertIn("Done. Press Enter to close.", r.stdout)
 
     def test_download_only(self):
+        self.default_format()
         r = self.share("n\n\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(os.listdir(self.downloads), ["test_tone.mp3"])
+        self.assertEqual(os.listdir(self.downloads), ["test_tone.m4a"])
         self.assertNotIn("uploadfile", self.mock.methods())
 
     def page_with_cover(self, picture):
@@ -2577,7 +2597,7 @@ class ShareScriptTests(ScriptBase):
         self.assertTrue(files[0].startswith("Cover Song") and files[0].endswith(kind), files)
         return os.path.join(self.downloads, files[0])
 
-    def test_a_download_is_an_mp3_with_its_cover_where_pcloud_looks_for_it(self):
+    def test_an_mp3_has_its_cover_where_pcloud_looks_for_it(self):
         # pCloud made small pictures only for mp3 files (the owner's account, 4 Dec 2026). The cover goes
         # where the old downloader put it: a JPEG front cover in an ID3 version 2.3 tag.
         # YouTube hands out WebP pictures; left to itself yt-dlp stores them as a PNG ten times the size.
@@ -2597,10 +2617,11 @@ class ShareScriptTests(ScriptBase):
 
     def test_pcloud_has_a_small_picture_for_a_song_downloaded_as_mp3_and_none_for_m4a(self):
         # the whole way: download, upload, then what "pcloud covers" says about the new song
+        # (the fake's rule, read from the owner's account: an mp3 with a picture in an ID3 v2.3 tag)
         self.page_with_cover("cover.webp")
         r = self.share("y\n\n\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.setting('AUDIO_FORMAT="m4a"')
+        self.default_format()
         r = self.share("y\n\n\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         stored = self.mock.files_in("/My Music")
@@ -2610,9 +2631,10 @@ class ShareScriptTests(ScriptBase):
         self.assertIn("  m4a: picture for 0 of 1; title or artist read from inside the file for 0\n"
                       "  mp3: picture for 1 of 1; title or artist read from inside the file for 1\n", r.stdout)
 
-    def test_m4a_is_still_there_for_the_asking_and_leaves_the_sound_alone(self):
+    def test_a_download_is_an_m4a_with_youtubes_own_sound_and_its_cover_as_a_jpeg(self):
+        # The default since 5 Dec 2026, the owner's choice: the sound as YouTube sends it, not converted.
         self.page_with_cover("cover.webp")
-        self.setting('AUDIO_FORMAT="m4a"')
+        self.default_format()
         r = self.share("n\n\n")
         song = self.downloaded_song(r, ".m4a")
         self.assertNotIn("AUDIO_FORMAT", r.stdout)
@@ -2620,44 +2642,50 @@ class ShareScriptTests(ScriptBase):
         self.assertEqual(kind, "JPEG")
         self.assertEqual(picture[:3], b"\xff\xd8\xff")
 
-        def sound(path):
-            return subprocess.run(["ffmpeg", "-loglevel", "error", "-i", path, "-map", "0:a", "-c", "copy",
-                                   "-f", "md5", "-"], capture_output=True, text=True, check=True).stdout
+        def sound(path):  # the sound's packets, as they are stored in the file
+            return subprocess.run(["ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", path, "-map", "0:a", "-c",
+                                   "copy", "-f", "md5", "-"], capture_output=True, text=True, check=True,
+                                  stdin=subprocess.DEVNULL).stdout
         self.assertEqual(sound(song), sound(os.path.join(self.tmp, "www", "test_tone.m4a")))
 
     def test_the_format_setting_is_read_the_way_a_person_types_it(self):
-        self.setting("AUDIO_FORMAT=' M4A '")
-        r = self.share("n\n\n")
-        self.assertEqual(os.listdir(self.downloads), ["test_tone.m4a"])
-        self.assertNotIn("AUDIO_FORMAT", r.stdout)
+        for value, saved in ((" MP3 ", "test_tone.mp3"), (" M4A ", "test_tone.m4a")):
+            with self.subTest(value=value):
+                shutil.rmtree(self.downloads, ignore_errors=True)
+                self.default_format()
+                self.setting(f"AUDIO_FORMAT='{value}'")
+                r = self.share("n\n\n")
+                self.assertEqual(os.listdir(self.downloads), [saved])
+                self.assertNotIn("AUDIO_FORMAT", r.stdout)
 
     @unittest.skipIf(sys.platform == "darwin", "the README's sed line is written for Termux (GNU sed)")
-    def test_the_two_lines_in_the_readme_switch_to_m4a_and_back(self):
+    def test_the_two_lines_in_the_readme_switch_to_mp3_and_back(self):
         with open(os.path.join(YT2PCLOUD, "README.md"), encoding="utf-8") as f:
             readme = f.read().splitlines()
-        to_m4a = [line for line in readme if 'AUDIO_FORMAT="m4a"' in line and ">>" in line]
-        to_mp3 = [line for line in readme if line.startswith("sed ") and "AUDIO_FORMAT" in line]
-        self.assertEqual((len(to_m4a), len(to_mp3)), (1, 1), (to_m4a, to_mp3))
+        to_mp3 = [line for line in readme if 'AUDIO_FORMAT="mp3"' in line and ">>" in line]
+        back = [line for line in readme if line.startswith("sed ") and "AUDIO_FORMAT" in line]
+        self.assertEqual((len(to_mp3), len(back)), (1, 1), (to_mp3, back))
         # each line stands in a block of its own: pasted together, the second would undo the first
-        self.assertNotEqual(readme[readme.index(to_m4a[0]) + 1], to_mp3[0])
+        self.assertNotEqual(readme[readme.index(to_mp3[0]) + 1], back[0])
         for ending in ("\n", ""):  # a settings file that was changed by hand may lack its last line break
-            with open(self.settings, "w") as f:
+            with open(self.settings, "w") as f:  # as the installer writes it: no AUDIO_FORMAT line
                 f.write(f'DOWNLOAD_DIR="{self.downloads}"\nYT2PCLOUD_HOME="{YT2PCLOUD}"{ending}')
-            for line, saved in ((to_m4a[0], "test_tone.m4a"), (to_m4a[0], "test_tone.m4a"),  # pasted twice
-                                (to_mp3[0], "test_tone.mp3")):
+            for line, saved in ((to_mp3[0], "test_tone.mp3"), (to_mp3[0], "test_tone.mp3"),  # pasted twice
+                                (back[0], "test_tone.m4a")):
                 with self.subTest(ending=ending, line=line):
                     subprocess.run(["bash", "-c", line], env=self.env, check=True, stdin=subprocess.DEVNULL)
                     shutil.rmtree(self.downloads, ignore_errors=True)
                     r = self.share("n\n\n")
                     self.assertEqual(os.listdir(self.downloads), [saved])
+                    self.assertNotIn("AUDIO_FORMAT", r.stdout)
                     self.assertIn(f"Upload {saved} to pCloud", r.stdout)  # ... and pcloud.py is still found
 
-    def test_a_format_nobody_knows_is_pointed_out_and_mp3_is_used(self):
+    def test_a_format_nobody_knows_is_pointed_out_and_m4a_is_used(self):
         self.setting('AUDIO_FORMAT="flac"')
         r = self.share("n\n\n")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f'AUDIO_FORMAT in {self.settings} is "flac": only mp3 and m4a are known. Using mp3.', r.stdout)
-        self.assertEqual(os.listdir(self.downloads), ["test_tone.mp3"])
+        self.assertIn(f'AUDIO_FORMAT in {self.settings} is "flac": only m4a and mp3 are known. Using m4a.', r.stdout)
+        self.assertEqual(os.listdir(self.downloads), ["test_tone.m4a"])
 
     def older_download(self, name):
         """Five seconds of another tone, left in the download folder under the name the next download gets."""
@@ -2672,15 +2700,19 @@ class ShareScriptTests(ScriptBase):
 
     def test_a_download_takes_the_place_of_an_older_file_of_the_very_same_name_only(self):
         # Left to itself yt-dlp takes a file that is already there for the song it was asked for and fetches
-        # nothing: the m4a of a download from before the change to mp3, or another video with the same title.
-        for old, new, left in (("test_tone.m4a", "test_tone.mp3", ["test_tone.m4a", "test_tone.mp3"]),
-                               ("test_tone.mp3", "test_tone.mp3", ["test_tone.mp3"]),
-                               ("test_tone.m4a", "test_tone.m4a", ["test_tone.m4a"])):
-            with self.subTest(old=old, new=new):
+        # nothing: the same video downloaded before, or another video with the same title. An older file of the
+        # other kind (the mp3 of a download made with AUDIO_FORMAT="mp3", the m4a of a default one) stays beside it.
+        for setting, old, new, left in (
+                (None, "test_tone.mp3", "test_tone.m4a", ["test_tone.m4a", "test_tone.mp3"]),  # the default
+                (None, "test_tone.m4a", "test_tone.m4a", ["test_tone.m4a"]),
+                ('AUDIO_FORMAT="mp3"', "test_tone.m4a", "test_tone.mp3", ["test_tone.m4a", "test_tone.mp3"]),
+                ('AUDIO_FORMAT="mp3"', "test_tone.mp3", "test_tone.mp3", ["test_tone.mp3"])):
+            with self.subTest(setting=setting, old=old):
                 shutil.rmtree(self.downloads, ignore_errors=True)
                 self.older_download(old)
-                if new.endswith(".m4a"):
-                    self.setting('AUDIO_FORMAT="m4a"')
+                self.default_format()
+                if setting:
+                    self.setting(setting)
                 r = self.share("n\n\n")
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertEqual(sorted(os.listdir(self.downloads)), left)
@@ -3063,15 +3095,20 @@ class ShareScriptTests(ScriptBase):
             f.write(f'<?xml version="1.0"?><rss version="2.0"><channel><title>Two of one title</title>{items}'
                     "</channel></rss>")
         self.url = f"{base}/feed.xml"
-        r = self.share("n\n\n")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("Saved: "), 1, r.stdout)
-        self.assertEqual(os.listdir(self.downloads), ["Same Song.mp3"])
-        song = os.path.join(self.downloads, "Same Song.mp3")
-        told = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=description", "-of",
-                               "csv=p=0", song], capture_output=True, text=True, stdin=subprocess.DEVNULL)
-        # the sound and the words of one and the same video: the later one, whole
-        self.assertEqual((round(self.seconds(song)), told.stdout.strip()), (5, "second video"))
+        for kind in ("mp3", "m4a"):  # as setUp asks, then the default: it would happen with either kind of file
+            with self.subTest(kind=kind):
+                shutil.rmtree(self.downloads, ignore_errors=True)
+                if kind == "m4a":
+                    self.default_format()
+                r = self.share("n\n\n")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(r.stdout.count("Saved: "), 1, r.stdout)
+                self.assertEqual(os.listdir(self.downloads), [f"Same Song.{kind}"])
+                song = os.path.join(self.downloads, f"Same Song.{kind}")
+                told = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=description", "-of",
+                                       "csv=p=0", song], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                # the sound and the words of one and the same video: the later one, whole
+                self.assertEqual((round(self.seconds(song)), told.stdout.strip()), (5, "second video"))
 
     def test_a_download_that_is_stopped_half_way_leaves_no_work_folder(self):
         self.url = self.url.replace("test_tone", "stalled_tone")
@@ -3133,7 +3170,7 @@ class ShareScriptTests(ScriptBase):
             original = f.read()
         self.assertEqual(picture_in(self.downloaded_song(self.share("n\n\n"))), ("JPEG", original))
         shutil.rmtree(self.downloads)
-        self.setting('AUDIO_FORMAT="m4a"')
+        self.default_format()
         self.assertEqual(picture_in(self.downloaded_song(self.share("n\n\n"), ".m4a")), ("JPEG", original))
 
     def test_a_cover_that_cannot_be_read_does_not_cost_the_song(self):
@@ -3146,7 +3183,10 @@ class ShareScriptTests(ScriptBase):
                         f.write(b"this is not a picture")
                     r = self.share("n\n\n")
                     song = self.downloaded_song(r, kind)  # ... and nothing is left lying beside it
-                    self.assertIn("The sound was saved, but one step went wrong", r.stdout)
+                    self.assertIn("The sound was saved, but one step went wrong on the way: see the lines with "
+                                  "ERROR above.\nMost often that is the cover picture, and the song then simply has "
+                                  "none.\n", r.stdout)
+                    self.assertNotIn("turned into an MP3", r.stdout)  # it is the kind of file that was asked for
                     self.assertIsNone(picture_in(song))
                     self.assertIn(f"Upload {os.path.basename(song)} to pCloud", r.stdout)
                     if kind == ".mp3":  # the title is still in the kind of tag pCloud says it reads
@@ -3154,7 +3194,7 @@ class ShareScriptTests(ScriptBase):
                             data = f.read()
                         self.assertEqual((data[:4], id3_text(data, "TIT2")),
                                          (b"ID3\x03", os.path.basename(song)[:-len(".mp3")]))
-            self.setting('AUDIO_FORMAT="m4a"')
+            self.default_format()
 
     def test_ctrl_c_at_the_already_there_question_does_not_start_the_download(self):
         # pcloud.py ends with 130 when Ctrl+C is pressed at one of its questions
@@ -3352,12 +3392,12 @@ class InstallerTests(Base):
     def test_a_line_added_by_hand_stays_after_an_update(self):
         folder = os.path.join(self.tmp, ".config", "yt2pcloud")
         os.makedirs(folder)
-        with open(os.path.join(folder, "settings.sh"), "w") as f:  # the README's line for m4a instead of MP3
-            f.write('DOWNLOAD_DIR="$HOME/storage/shared/Podcasts"\nYT2PCLOUD_HOME="/old"\nAUDIO_FORMAT="m4a"\n')
+        with open(os.path.join(folder, "settings.sh"), "w") as f:  # the README's line for MP3 instead of m4a
+            f.write('DOWNLOAD_DIR="$HOME/storage/shared/Podcasts"\nYT2PCLOUD_HOME="/old"\nAUDIO_FORMAT="mp3"\n')
         r = self.install(stdin=LOGIN)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.settings().splitlines(), ['DOWNLOAD_DIR="$HOME/storage/shared/Podcasts"',
-                                                        'AUDIO_FORMAT="m4a"', f'YT2PCLOUD_HOME="{YT2PCLOUD}"'])
+                                                        'AUDIO_FORMAT="mp3"', f'YT2PCLOUD_HOME="{YT2PCLOUD}"'])
 
     def test_a_settings_file_that_names_no_folder_shows_the_folder_the_share_script_will_use(self):
         folder = os.path.join(self.tmp, ".config", "yt2pcloud")

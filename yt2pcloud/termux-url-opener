@@ -5,7 +5,7 @@
 
 DOWNLOAD_DIR="$HOME/storage/shared/Music"
 YT2PCLOUD_HOME="$HOME/youtube-to-pcloud/yt2pcloud"
-AUDIO_FORMAT="mp3"
+AUDIO_FORMAT="m4a"
 SETTINGS="$HOME/.config/yt2pcloud/settings.sh"
 # shellcheck source=/dev/null
 [ -f "$SETTINGS" ] && . "$SETTINGS"
@@ -60,26 +60,27 @@ clear_work() {
 }
 trap clear_work EXIT
 
-# MP3, because pCloud made the small pictures of its song lists only for MP3 files: on the
-# owner's account, 4 December 2026, 84 of 212 mp3 files had one and none of 48 m4a, 12 opus
-# and 1 wav. YouTube has no MP3, so the sound (bestaudio[ext=m4a], YouTube's own AAC) is
-# converted: some seconds per song, and a file up to about twice the size. --audio-quality 0
-# is the best MP3 quality, so that the conversion costs as little of the sound as it can.
-# The tag is ID3 version 2.3, the only one pCloud's help page says it reads. yt-dlp writes
-# that version when it puts the cover in; the Metadata line keeps it for a song whose cover
-# could not be put in.
-# AUDIO_FORMAT="m4a" in settings.sh keeps YouTube's sound exactly as it is, without a
-# conversion and, as far as measured, without a picture in pCloud's lists.
+# m4a by default: YouTube's own sound (bestaudio[ext=m4a], AAC), saved as it comes: not
+# converted, and at its own size. The owner's choice, 5 December 2026. (Only a video for which
+# YouTube has no m4a sound gets its sound converted into m4a.)
+# MP3 only when AUDIO_FORMAT="mp3" in settings.sh asks for it, because pCloud made the small
+# pictures of its song lists only for MP3 files: on the owner's account, 4 December 2026, 84 of
+# 212 mp3 files had one and none of 48 m4a, 12 opus and 1 wav. YouTube has no MP3, so the sound
+# is then converted: some seconds per song, a file up to about twice the size, and a little of
+# the quality. --audio-quality 0 is the best MP3 quality, so that the conversion costs as little
+# of the sound as it can. The tag is ID3 version 2.3, the only one pCloud's help page says it
+# reads. yt-dlp writes that version when it puts the cover in; the Metadata line keeps it for a
+# song whose cover could not be put in.
 AUDIO_FORMAT="${AUDIO_FORMAT//[[:space:]]/}"
-want=mp3
-sound=(-x --audio-format mp3 --audio-quality 0 --ppa "Metadata+ffmpeg_o:-id3v2_version 3")
+want=m4a
+sound=(-x --audio-format m4a)
 case "${AUDIO_FORMAT,,}" in
-    mp3) ;;
-    m4a)
-        want=m4a
-        sound=(-x --audio-format m4a)
+    m4a) ;;
+    mp3)
+        want=mp3
+        sound=(-x --audio-format mp3 --audio-quality 0 --ppa "Metadata+ffmpeg_o:-id3v2_version 3")
         ;;
-    *) echo "AUDIO_FORMAT in $SETTINGS is \"$AUDIO_FORMAT\": only mp3 and m4a are known. Using mp3." ;;
+    *) echo "AUDIO_FORMAT in $SETTINGS is \"$AUDIO_FORMAT\": only m4a and mp3 are known. Using m4a." ;;
 esac
 
 # The cover is stored as a JPEG. YouTube hands out WebP pictures, which yt-dlp would
