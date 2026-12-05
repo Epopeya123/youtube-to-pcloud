@@ -18,7 +18,9 @@ is already in the playlist you pick is not added twice either: it says "already 
 
 On the phone, a new download takes the place of an older file with exactly the same name in the download folder,
 and only once it is complete: a download that fails leaves what was there alone. The `.m4a` of an earlier
-download stays beside the new `.mp3`.
+download stays beside the new `.mp3`. If a folder there has the song's name, the song is saved as
+`Song (new).mp3` instead (or `(new 2)` and so on), never in place of a file of yours; the screen always says
+where it went.
 
 ## The `pcloud` command
 
@@ -258,7 +260,7 @@ Plain HTTPS calls to pCloud's public API ([docs.pcloud.com](https://docs.pcloud.
 `tfa_login`, see `CLAUDE.md`), `userinfo` and `listtokens` for the check, `createfolderifnotexists`, `stat` and
 `uploadfile` to upload, `listfolder` to see what is already there, and `collection_list` /
 `collection_linkfiles` / `collection_create` for playlists (pCloud calls playlists "collections", type 1).
-`pcloud covers` and `pcloud covertest` also ask `getthumblink` whether a small picture can be made. The test
+`pcloud covers` and `pcloud covertest` also ask `getthumblink` for a link to a song's small picture. The test
 removes its own test sounds with `deletefile` and its folder with `deletefolder`, which pCloud refuses for a
 folder that still holds something; nothing else in the script removes anything from pCloud.
 Accounts live in the EU (`eapi.pcloud.com`) or the US (`api.pcloud.com`); the sign-in tries the EU first and
