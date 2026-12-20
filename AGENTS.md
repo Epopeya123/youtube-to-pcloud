@@ -5,11 +5,9 @@ This project's own rules are in [CLAUDE.md](CLAUDE.md). Claude Code loads it aut
 <!-- BEGIN agents-scratch global rules pointer (source: Epopeya123/agents-scratch instructions/repo-pointer.md; change it there, then in every repo listed in its AGENT-INDEX.md) -->
 ## The owner's global rules (every agent, including cloud sessions)
 
-The owner (Nacho) keeps one set of rules for every agent (Claude Code, Codex, Antigravity), and his shared skills, in
-the private repository `Epopeya123/agents-scratch`: `instructions/global.md` and `skills/`, listed in `AGENT-INDEX.md`.
-On his laptop they are loaded automatically. In a cloud session they are not: read `instructions/global.md` there if
-you can reach it (for example
-`gh api repos/Epopeya123/agents-scratch/contents/instructions/global.md -H "Accept: application/vnd.github.raw"`).
+Nacho keeps [global rules](https://github.com/Epopeya123/agents-scratch/blob/main/instructions/global.md)
+and the [shared skill index](https://github.com/Epopeya123/agents-scratch/blob/main/AGENT-INDEX.md) in
+`Epopeya123/agents-scratch`. Cloud sessions should read the rules through connected GitHub.
 If you can't, follow at least these:
 
 1. Lead with the answer and be brief; gloss a technical term in one plain line. He is a domain expert, not a software
@@ -19,5 +17,7 @@ If you can't, follow at least these:
    can; never commit straight to `main`/`master`; push every commit; land it with a `--no-ff` merge, then delete the
    merged branch.
 4. Never delete a branch with unmerged pushed commits, or otherwise discard pushed work, unless he says so.
-5. To change these rules or a shared skill, edit them in `agents-scratch` (on a branch), not in this repository.
+5. Edit shared skills in a worktree of the repository named in the index. Keep GitHub authoritative.
+   Follow [STORAGE.md](https://github.com/Epopeya123/agents-scratch/blob/main/STORAGE.md#saving-a-skill-change)
+   for private recovery copies. With Drive alone, start at `Agents Scratch/STORAGE.md`.
 <!-- END agents-scratch global rules pointer -->
